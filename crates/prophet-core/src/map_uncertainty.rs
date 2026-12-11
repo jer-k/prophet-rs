@@ -43,6 +43,28 @@ pub struct SimulationRows<'a> {
   pub multiplicative: &'a [f64],
   /// Changes to some rows' additive and multiplicative terms that differ per sample.
   pub offsets: Option<SampleOffsets<'a>>,
+  /// Optional decay of trend draws toward a fixed level before adding observation noise.
+  pub damping: Option<TrendDamping<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TrendDamping<'a> {
+  /// The trend in output units at the end of training.
+  pub level: f64,
+  /// One factor in [0, 1] per row. A factor of one preserves the original trend.
+  pub decay: &'a [f64],
+}
+
+impl TrendDamping<'_> {
+  pub(crate) fn apply(self, row: usize, trend: f64) -> f64 {
+    let factor = self.decay[row];
+
+    if factor == 1.0 {
+      return trend;
+    }
+
+    (trend - self.level) * factor + self.level
+  }
 }
 
 /// Per-sample changes to the fixed terms of some rows, such as a forecast regressor's draws.
@@ -170,6 +192,17 @@ fn prepare<'a>(
   let count = rows.timestamps.len();
 
   if rows.additive.len() != count || rows.multiplicative.len() != count {
+    return Err(SimulationError::InvalidShape);
+  }
+
+  if rows.damping.is_some_and(|damping| {
+    !damping.level.is_finite()
+      || damping.decay.len() != count
+      || damping
+        .decay
+        .iter()
+        .any(|factor| !(0.0..=1.0).contains(factor))
+  }) {
     return Err(SimulationError::InvalidShape);
   }
 
@@ -563,6 +596,9 @@ fn draw_row(
         floor + (capacities[row] - floor) * stable_sigmoid(fixed + shift)
       }
     };
+    let trend = rows
+      .damping
+      .map_or(trend, |damping| damping.apply(row, trend));
     let (additive, multiplicative) = match offsets {
       Some((additive, multiplicative)) => (
         rows.additive[row] + additive[sample],
@@ -752,6 +788,7 @@ mod tests {
       additive,
       multiplicative,
       offsets: None,
+      damping: None,
     }
   }
 

@@ -75,6 +75,7 @@ fn a_single_draw_reproduces_the_map_simulation() {
     additive: &additive,
     multiplicative: &multiplicative,
     offsets: None,
+    damping: None,
   };
   let model = SimulationTrend::Linear {
     trend: &trend,
@@ -328,6 +329,7 @@ fn a_single_logistic_draw_reproduces_the_map_simulation() {
       additive: &additive,
       multiplicative: &multiplicative,
       offsets: None,
+      damping: None,
     },
     options(32),
   )

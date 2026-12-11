@@ -87,6 +87,7 @@ fn fixed_public_logistic_states_match_python_finite_and_singular_rows() {
           additive: &[0.0],
           multiplicative: &[0.0],
           offsets: None,
+          damping: None,
         },
         SimulationOptions {
           seed: 19,

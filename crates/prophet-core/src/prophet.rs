@@ -9,8 +9,10 @@ use std::fmt;
 use crate::additional_features::{
   AdditionalFeatureLayoutView, FeatureMatrixView, SeasonalityMaskView, unconditional_masks,
 };
+use crate::logistic_map::{LogisticMapModel, fit_logistic_map, predict_logistic_map};
 use crate::map_uncertainty::{
-  SimulationError, SimulationOptions, SimulationRows, SimulationTrend, simulate_intervals,
+  SimulationError, SimulationOptions, SimulationRows, SimulationTrend, TrendDamping,
+  simulate_intervals,
 };
 pub use crate::mixed_map::ComponentMode;
 use crate::mixed_map::{
@@ -24,6 +26,7 @@ use crate::piecewise_map::{
 use crate::seasonality::SeasonalitySpec;
 use crate::stan::linear_optimizer::LinearOptimizerOptions;
 pub use crate::target_scaling::ScalingMode;
+use crate::target_scaling::{LogisticFloorPolicy, TargetScalingError, resolve_logistic_scaling};
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +41,7 @@ const FIXED_COLUMNS: usize = 4;
 pub enum Growth {
   Linear,
   Flat,
+  Logistic,
 }
 
 /// How a built-in seasonality is chosen.
@@ -126,11 +130,13 @@ pub enum Changepoints {
   At(Vec<i64>),
 }
 
-/// Rows to fit or predict: timestamps, and a value per row for each regressor.
+/// Rows to fit or predict, with one value per timestamp for each supplied column.
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
   timestamps: &'a [i64],
   regressors: Vec<(&'a str, &'a [f64])>,
+  capacity: Option<&'a [f64]>,
+  floor: Option<&'a [f64]>,
 }
 
 impl<'a> Rows<'a> {
@@ -138,13 +144,27 @@ impl<'a> Rows<'a> {
   pub fn new(timestamps: &'a [i64]) -> Self {
     Self {
       timestamps,
-      regressors: vec![],
+      ..Self::default()
     }
   }
 
   #[must_use]
   pub fn regressor(mut self, name: &'a str, values: &'a [f64]) -> Self {
     self.regressors.push((name, values));
+    self
+  }
+
+  /// Set the required logistic capacities in output units.
+  #[must_use]
+  pub fn capacity(mut self, values: &'a [f64]) -> Self {
+    self.capacity = Some(values);
+    self
+  }
+
+  /// Set explicit logistic floors in output units. Supply these at prediction if used at fit.
+  #[must_use]
+  pub fn floor(mut self, values: &'a [f64]) -> Self {
+    self.floor = Some(values);
     self
   }
 
@@ -157,6 +177,17 @@ impl<'a> Rows<'a> {
       .map(|(_, values)| *values)
       .ok_or_else(|| Error::MissingRegressor(name.to_owned()))?;
 
+    self.check_column(name, values, || Error::InvalidRegressor(name.to_owned()))?;
+
+    Ok(values)
+  }
+
+  fn check_column(
+    &self,
+    name: &str,
+    values: &[f64],
+    invalid: impl FnOnce() -> Error,
+  ) -> Result<(), Error> {
     if values.len() != self.timestamps.len() {
       return Err(Error::LengthMismatch {
         name: name.to_owned(),
@@ -166,11 +197,32 @@ impl<'a> Rows<'a> {
     }
 
     if values.iter().any(|value| !value.is_finite()) {
-      return Err(Error::InvalidRegressor(name.to_owned()));
+      return Err(invalid());
     }
 
-    Ok(values)
+    Ok(())
   }
+
+  fn logistic_bounds(&self) -> Result<LogisticBounds<'a>, Error> {
+    let capacity = self.capacity.ok_or(Error::MissingCapacity)?;
+    self.check_column("capacity", capacity, || {
+      Error::InvalidLogisticColumn("capacity")
+    })?;
+
+    if let Some(floor) = self.floor {
+      self.check_column("floor", floor, || Error::InvalidLogisticColumn("floor"))?;
+    }
+
+    Ok(LogisticBounds {
+      capacity,
+      floor: self.floor,
+    })
+  }
+}
+
+struct LogisticBounds<'a> {
+  capacity: &'a [f64],
+  floor: Option<&'a [f64]>,
 }
 
 /// Why a model could not be fitted or used.
@@ -186,6 +238,13 @@ pub enum Error {
   MissingRegressor(String),
   /// A regressor has values that are not finite, or too extreme to standardize.
   InvalidRegressor(String),
+  MissingCapacity,
+  MissingFloor,
+  UnexpectedFloor,
+  /// A logistic bounds column contains a nonfinite value.
+  InvalidLogisticColumn(&'static str),
+  CapacityNotAboveFloor,
+  InvalidTrendHalfLife,
   /// A holiday's window is inverted, or its days overflow.
   InvalidHoliday(String),
   /// Two components share a name.
@@ -205,6 +264,14 @@ impl fmt::Display for Error {
       } => write!(f, "`{name}` has {actual} values for {expected} timestamps"),
       Self::MissingRegressor(name) => write!(f, "rows do not include the regressor `{name}`"),
       Self::InvalidRegressor(name) => write!(f, "regressor `{name}` has unusable values"),
+      Self::MissingCapacity => write!(f, "logistic growth requires a capacity column"),
+      Self::MissingFloor => write!(f, "this logistic model requires a floor column"),
+      Self::UnexpectedFloor => write!(f, "this logistic model was fitted without a floor column"),
+      Self::InvalidLogisticColumn(name) => write!(f, "logistic `{name}` values must be finite"),
+      Self::CapacityNotAboveFloor => write!(f, "logistic capacity must be greater than floor"),
+      Self::InvalidTrendHalfLife => {
+        write!(f, "trend half-life must be finite and greater than zero")
+      }
       Self::InvalidHoliday(name) => write!(f, "holiday `{name}` has an invalid date or window"),
       Self::DuplicateName(name) => write!(f, "more than one component is named `{name}`"),
       Self::Fit(error) => write!(f, "the model could not be fitted: {error:?}"),
@@ -220,6 +287,9 @@ impl std::error::Error for Error {}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prophet {
   pub growth: Growth,
+  /// Optional days for the future trend's distance from its last fitted value to halve.
+  /// This is an extension to Prophet, disabled by default.
+  pub trend_half_life_days: Option<f64>,
   pub changepoints: Changepoints,
   pub changepoint_prior_scale: f64,
   pub yearly: BuiltIn,
@@ -238,6 +308,7 @@ impl Default for Prophet {
   fn default() -> Self {
     Self {
       growth: Growth::Linear,
+      trend_half_life_days: None,
       changepoints: Changepoints::Automatic {
         count: DEFAULT_CHANGEPOINT_COUNT,
         range: DEFAULT_CHANGEPOINT_RANGE,
@@ -260,6 +331,13 @@ impl Default for Prophet {
 impl Prophet {
   /// Fit the model to one value per row. Rows may be in any order.
   pub fn fit(&self, rows: &Rows<'_>, values: &[f64]) -> Result<FittedProphet, Error> {
+    if self
+      .trend_half_life_days
+      .is_some_and(|days| !days.is_finite() || days <= 0.0)
+    {
+      return Err(Error::InvalidTrendHalfLife);
+    }
+
     if values.len() != rows.timestamps.len() {
       return Err(Error::LengthMismatch {
         name: "values".to_owned(),
@@ -306,37 +384,103 @@ impl Prophet {
         as_numbers(&points)
       }
     };
-    let trend = match self.growth {
-      Growth::Linear => MixedTrendInput::Linear {
-        changepoints: &changepoints,
-      },
-      Growth::Flat => MixedTrendInput::Flat {
-        changepoints: &changepoints,
-      },
-    };
     let matrix = features.matrix(&sorted, &columns);
     let masks = all_rows(sorted.len(), layout.seasonalities.len())?;
 
-    let model = fit_mixed_map(
-      &timestamps,
-      &values,
-      trend,
-      &layout.seasonalities,
-      masks.view(),
-      matrix.view(),
-      layout.view(),
-      &layout.modes,
-      self.changepoint_prior_scale,
-      LinearOptimizerOptions::default(),
-      self.scaling,
-    )
-    .map_err(Error::Fit)?;
+    let model = match self.growth {
+      Growth::Logistic => {
+        let bounds = rows.logistic_bounds()?;
+        let sort_column = |column: &[f64]| order.iter().map(|&row| column[row]).collect::<Vec<_>>();
+        let capacity = sort_column(bounds.capacity);
+        let floor = bounds.floor.map(sort_column);
 
-    Ok(FittedProphet {
+        let model = fit_logistic_map(
+          &timestamps,
+          &values,
+          &capacity,
+          floor.as_deref(),
+          &changepoints,
+          &layout.seasonalities,
+          masks.view(),
+          matrix.view(),
+          layout.view(),
+          &layout.modes,
+          self.changepoint_prior_scale,
+          LinearOptimizerOptions::default(),
+          self.scaling,
+        )
+        .map_err(|error| {
+          // The kernel also uses InvalidConfiguration for unrelated fit settings.
+          if error == PiecewiseMapError::InvalidConfiguration
+            && resolve_logistic_scaling(&values, &capacity, floor.as_deref(), self.scaling)
+              == Err(TargetScalingError::InvalidScaling)
+          {
+            Error::CapacityNotAboveFloor
+          } else {
+            Error::Fit(error)
+          }
+        })?;
+
+        Model::Logistic(model)
+      }
+      Growth::Linear | Growth::Flat => {
+        let trend = if self.growth == Growth::Linear {
+          MixedTrendInput::Linear {
+            changepoints: &changepoints,
+          }
+        } else {
+          MixedTrendInput::Flat {
+            changepoints: &changepoints,
+          }
+        };
+
+        let model = fit_mixed_map(
+          &timestamps,
+          &values,
+          trend,
+          &layout.seasonalities,
+          masks.view(),
+          matrix.view(),
+          layout.view(),
+          &layout.modes,
+          self.changepoint_prior_scale,
+          LinearOptimizerOptions::default(),
+          self.scaling,
+        )
+        .map_err(Error::Fit)?;
+
+        Model::Mixed(model)
+      }
+    };
+
+    let mut fitted = FittedProphet {
       model,
       features,
       layout,
-    })
+      damping: None,
+    };
+
+    if let (Some(half_life_days), Some(&last)) = (self.trend_half_life_days, order.last()) {
+      let last_row = Rows {
+        timestamps: &rows.timestamps[last..=last],
+        regressors: rows
+          .regressors
+          .iter()
+          .filter_map(|&(name, values)| Some((name, values.get(last..=last)?)))
+          .collect(),
+        capacity: rows.capacity.and_then(|values| values.get(last..=last)),
+        floor: rows.floor.and_then(|values| values.get(last..=last)),
+      };
+      let level = fitted.predict(&last_row)?.trend[0];
+
+      fitted.damping = Some(Damping {
+        end: rows.timestamps[last],
+        half_life_days,
+        level,
+      });
+    }
+
+    Ok(fitted)
   }
 
   /// Custom seasonalities in order, then the enabled yearly, weekly and daily ones.
@@ -664,9 +808,42 @@ fn as_numbers(timestamps: &[i64]) -> Vec<f64> {
 /// A fitted model, ready to forecast.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FittedProphet {
-  model: MixedMapModel,
+  model: Model,
   features: Features,
   layout: Layout,
+  damping: Option<Damping>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Model {
+  Mixed(MixedMapModel),
+  Logistic(LogisticMapModel),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Damping {
+  end: i64,
+  half_life_days: f64,
+  level: f64,
+}
+
+impl Damping {
+  fn decay(self, timestamp: i64) -> f64 {
+    if timestamp <= self.end {
+      return 1.0;
+    }
+
+    let elapsed_ms = i128::from(timestamp) - i128::from(self.end);
+    let elapsed_days = elapsed_ms as f64 / DAY_MS as f64;
+    (-std::f64::consts::LN_2 * (elapsed_days / self.half_life_days)).exp()
+  }
+}
+
+struct Prediction<'a> {
+  forecast: Forecast,
+  trend: SimulationTrend<'a>,
+  noise_scale: f64,
+  decay: Option<Vec<f64>>,
 }
 
 /// One forecast value per row, in row order.
@@ -719,14 +896,20 @@ pub struct Intervals {
 }
 
 impl FittedProphet {
-  /// The fitted kernel state.
-  #[must_use]
-  pub fn model(&self) -> &MixedMapModel {
-    &self.model
-  }
-
   /// Forecast each row.
   pub fn predict(&self, rows: &Rows<'_>) -> Result<Forecast, Error> {
+    Ok(
+      self
+        .predict_rows(rows, &as_numbers(rows.timestamps))?
+        .forecast,
+    )
+  }
+
+  fn predict_rows<'a>(
+    &'a self,
+    rows: &Rows<'a>,
+    timestamps: &[f64],
+  ) -> Result<Prediction<'a>, Error> {
     let row_count = rows.timestamps.len();
     let columns = self
       .features
@@ -737,33 +920,141 @@ impl FittedProphet {
     let matrix = self.features.matrix(rows.timestamps, &columns);
     let masks = all_rows(row_count, self.layout.seasonalities.len())?;
 
-    let batch = predict_mixed_map(
-      &as_numbers(rows.timestamps),
-      self.model.target_scaling,
-      &self.model.trend,
-      self.model.noise_scale,
-      &self.layout.seasonalities,
-      &self.model.coefficients,
-      masks.view(),
-      matrix.view(),
-      self.layout.view(),
-      &self.model.additional_coefficients,
-      &self.layout.modes,
-    )
-    .map_err(Error::Predict)?;
+    let (mut forecast, trend, noise_scale) = match &self.model {
+      Model::Mixed(model) => {
+        let scaling = model.target_scaling;
+        let batch = predict_mixed_map(
+          timestamps,
+          scaling,
+          &model.trend,
+          model.noise_scale,
+          &self.layout.seasonalities,
+          &model.coefficients,
+          masks.view(),
+          matrix.view(),
+          self.layout.view(),
+          &model.additional_coefficients,
+          &self.layout.modes,
+        )
+        .map_err(Error::Predict)?;
+        let trend = match &model.trend {
+          MixedTrendModel::Linear(trend) => SimulationTrend::Linear { trend, scaling },
+          MixedTrendModel::Flat { level } => SimulationTrend::Flat {
+            level: *level,
+            scaling,
+          },
+        };
 
-    let width = FIXED_COLUMNS + self.layout.names.len();
-    let column = |index: usize| -> Vec<f64> {
-      batch
-        .values()
-        .iter()
-        .skip(index)
-        .step_by(width)
-        .copied()
-        .collect()
+        (
+          self.unpack_forecast(batch.values()),
+          trend,
+          model.noise_scale,
+        )
+      }
+      Model::Logistic(model) => {
+        let bounds = rows.logistic_bounds()?;
+        let compatible = match (model.scaling.floor_policy, bounds.floor) {
+          (LogisticFloorPolicy::Implicit(floor), None) => {
+            bounds.capacity.iter().all(|&capacity| capacity > floor)
+          }
+          (LogisticFloorPolicy::Explicit, Some(floors)) => bounds
+            .capacity
+            .iter()
+            .zip(floors)
+            .all(|(capacity, floor)| capacity > floor),
+          (LogisticFloorPolicy::Implicit(_), Some(_)) => return Err(Error::UnexpectedFloor),
+          (LogisticFloorPolicy::Explicit, None) => return Err(Error::MissingFloor),
+        };
+
+        if !compatible {
+          return Err(Error::CapacityNotAboveFloor);
+        }
+
+        let batch = predict_logistic_map(
+          timestamps,
+          bounds.capacity,
+          bounds.floor,
+          model.scaling,
+          &model.parameters,
+          model.time_origin,
+          model.time_scale,
+          &model.changepoint_timestamps,
+          model.noise_scale,
+          &self.layout.seasonalities,
+          &model.coefficients,
+          masks.view(),
+          matrix.view(),
+          self.layout.view(),
+          &model.additional_coefficients,
+          &self.layout.modes,
+        )
+        .map_err(Error::Predict)?;
+        let trend = SimulationTrend::Logistic {
+          parameters: &model.parameters,
+          scaling: model.scaling,
+          capacities: bounds.capacity,
+          floors: bounds.floor,
+          time_origin: model.time_origin,
+          time_scale: model.time_scale,
+          changepoints: &model.changepoint_timestamps,
+        };
+
+        (
+          self.unpack_forecast(batch.values()),
+          trend,
+          model.noise_scale,
+        )
+      }
     };
 
-    Ok(Forecast {
+    let decay = if let Some(damping) = self.damping {
+      let decay: Vec<f64> = rows
+        .timestamps
+        .iter()
+        .map(|&time| damping.decay(time))
+        .collect();
+      let adjustment = TrendDamping {
+        level: damping.level,
+        decay: &decay,
+      };
+
+      for (row, &factor) in decay.iter().enumerate() {
+        if factor == 1.0 {
+          continue;
+        }
+
+        let trend = adjustment.apply(row, forecast.trend[row]);
+        let value = trend * (1.0 + forecast.multiplicative[row]) + forecast.additive[row];
+
+        if !trend.is_finite() || !value.is_finite() {
+          return Err(Error::Predict(
+            PiecewiseMapPredictionError::NonFiniteResult { row },
+          ));
+        }
+
+        forecast.trend[row] = trend;
+        forecast.yhat[row] = value;
+      }
+
+      Some(decay)
+    } else {
+      None
+    };
+
+    Ok(Prediction {
+      forecast,
+      trend,
+      noise_scale,
+      decay,
+    })
+  }
+
+  fn unpack_forecast(&self, values: &[f64]) -> Forecast {
+    let width = FIXED_COLUMNS + self.layout.names.len();
+    let column =
+      |index: usize| -> Vec<f64> { values.iter().skip(index).step_by(width).copied().collect() };
+
+    Forecast {
       trend: column(0),
       additive: column(1),
       multiplicative: column(2),
@@ -778,7 +1069,7 @@ impl FittedProphet {
           values: column(FIXED_COLUMNS + index),
         })
         .collect(),
-    })
+    }
   }
 
   /// Forecast each row with simulated uncertainty. Memory grows with the rows, not the samples.
@@ -787,24 +1078,30 @@ impl FittedProphet {
     rows: &Rows<'_>,
     options: IntervalOptions,
   ) -> Result<(Forecast, Intervals), Error> {
-    let forecast = self.predict(rows)?;
-    let scaling = self.model.target_scaling;
-    let trend = match &self.model.trend {
-      MixedTrendModel::Linear(trend) => SimulationTrend::Linear { trend, scaling },
-      MixedTrendModel::Flat { level } => SimulationTrend::Flat {
-        level: *level,
-        scaling,
-      },
+    let timestamps = as_numbers(rows.timestamps);
+    let Prediction {
+      forecast,
+      trend,
+      noise_scale,
+      decay,
+    } = self.predict_rows(rows, &timestamps)?;
+    let damping = match (self.damping, decay.as_deref()) {
+      (Some(damping), Some(decay)) => Some(TrendDamping {
+        level: damping.level,
+        decay,
+      }),
+      _ => None,
     };
 
     let simulated = simulate_intervals(
       trend,
-      self.model.noise_scale,
+      noise_scale,
       SimulationRows {
-        timestamps: &as_numbers(rows.timestamps),
+        timestamps: &timestamps,
         additive: &forecast.additive,
         multiplicative: &forecast.multiplicative,
         offsets: None,
+        damping,
       },
       SimulationOptions {
         seed: options.seed,
