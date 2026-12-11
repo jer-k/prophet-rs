@@ -5,6 +5,7 @@ use crate::fourier::{
   FourierError, FourierSeasonality, apply_seasonality_masks, checked_element_count,
   coefficient_count, make_fourier_features,
 };
+use crate::map_objective::linear_design_columns;
 use crate::piecewise_linear::PiecewiseTrend;
 use crate::piecewise_map::{MapFitSummary, MapTermination, PiecewiseMapError};
 use crate::seasonality::SeasonalitySpec;
@@ -157,12 +158,12 @@ pub(crate) fn prepare_mixed_fit(
     .checked_add(additional_features.column_count)
     .ok_or(PiecewiseMapError::SizeOverflow)?;
   // Flat rows keep `[1, 0]`: the flat objective adds its own prior-only delta columns.
-  let trend_count = match trend_input {
-    MixedTrendInput::Linear { changepoints } => 2_usize
-      .checked_add(changepoints.len())
-      .ok_or(PiecewiseMapError::SizeOverflow)?,
-    MixedTrendInput::Flat { .. } => 2,
+  let design_changepoints = match trend_input {
+    MixedTrendInput::Linear { changepoints } => changepoints.len(),
+    MixedTrendInput::Flat { .. } => 0,
   };
+  let trend_count =
+    linear_design_columns(design_changepoints, 0).ok_or(PiecewiseMapError::SizeOverflow)?;
   let feature_values = make_combined_features(
     timestamps,
     &fourier_seasonalities,
@@ -225,8 +226,7 @@ pub(crate) fn prepare_mixed_fit(
     }));
   }
 
-  let column_count = trend_count
-    .checked_add(feature_count)
+  let column_count = linear_design_columns(design_changepoints, feature_count)
     .ok_or(PiecewiseMapError::SizeOverflow)?;
   let count = checked_element_count(values.len(), column_count).map_err(map_fourier_fit_error)?;
   let mut design = vec![0.0; count];

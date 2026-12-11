@@ -3,13 +3,13 @@
 //!
 //! Python runs `ceil(uncertainty_samples / draws)` paths for each draw, so sample `s` uses draw
 //! `s / per_draw`. Paths come from one sample-major stream, as in the MAP simulation, so a
-//! single draw reproduces the MAP simulation exactly. Rows are produced one at a time.
+//! single draw reproduces the MAP simulation exactly.
 
 use crate::logistic_map::{LogisticParameters, LogisticPredictionTrend, stable_sigmoid};
 use crate::map_uncertainty::{
   MAX_ROWS, PathProcess, PathSampler, PredictiveIntervals, PredictiveSamples, SampleOffsets,
-  SimulationError, SimulationOptions, checked_interval_budget, checked_interval_work,
-  checked_sample_cells, draw_sample_paths, row_interval, zeroed,
+  SimulationError, SimulationOptions, append_row_intervals, checked_interval_budget,
+  checked_interval_work, checked_sample_cells, draw_one_path_at_a_time, draw_sample_paths, zeroed,
 };
 use crate::mixed_map::ComponentMode;
 use crate::mixed_mcmc::MAX_DRAWS;
@@ -253,52 +253,85 @@ pub fn samples_per_draw(requested: usize, draws: usize) -> usize {
   requested.div_ceil(draws.max(1)).max(1)
 }
 
-/// Each draw's restored trend, additive total and multiplicative total at one row.
+/// One draw's restored trend, additive total and multiplicative total at one row.
+#[derive(Clone, Copy, Default)]
 struct RowTerms {
-  trend: Vec<f64>,
-  additive: Vec<f64>,
-  multiplicative: Vec<f64>,
+  trend: f64,
+  additive: f64,
+  multiplicative: f64,
 }
 
-/// Fill one row's terms for every draw. Linear and flat trends are restored to observation
-/// units; logistic ones stay on the logit scale, which the capacity maps after any change.
-fn row_terms(
-  draws: &PosteriorDraws<'_>,
-  trends: &DrawTrends<'_>,
+struct PreparedRow<'a> {
+  index: usize,
   timestamp: f64,
-  features: &[f64],
-  row: usize,
-  terms: &mut RowTerms,
-) -> Result<(), SimulationError> {
-  let failed = |_| SimulationError::NonFiniteResult { row, sample: 0 };
+  time: f64,
+  floor: f64,
+  features: &'a [f64],
+  offsets: Option<(&'a [f64], &'a [f64])>,
+}
 
-  for index in 0..draws.count {
+impl<'a> PreparedRow<'a> {
+  fn new(
+    draws: PosteriorDraws<'_>,
+    rows: PosteriorRows<'a>,
+    row: usize,
+    samples: usize,
+  ) -> Result<Self, SimulationError> {
+    let timestamp = rows.timestamps[row];
+    let time = draws
+      .time_bounds()
+      .map_or(0.0, |(origin, scale, _)| (timestamp - origin) / scale);
+    let floor = match draws.trend {
+      PosteriorTrend::Logistic {
+        scaling, floors, ..
+      } => scaling
+        .row_floor(floors, row)
+        .map_err(|_| SimulationError::InvalidModel)?,
+      _ => 0.0,
+    };
+    let features = draws.modes.len();
+
+    Ok(Self {
+      index: row,
+      timestamp,
+      time,
+      floor,
+      features: &rows.features[row * features..(row + 1) * features],
+      offsets: rows
+        .offsets
+        .and_then(|offsets| offsets.for_row(row, samples)),
+    })
+  }
+
+  /// Linear and flat trends use observation units. Logistic trends stay on the logit scale.
+  fn terms(
+    &self,
+    draws: PosteriorDraws<'_>,
+    trends: &DrawTrends<'_>,
+    index: usize,
+  ) -> Result<RowTerms, SimulationError> {
+    let row = self.index;
+    let failed = |_| SimulationError::NonFiniteResult { row, sample: 0 };
     let trend = match (trends, draws.trend) {
       (DrawTrends::Linear(trends), PosteriorTrend::Linear { scaling, .. }) => {
         let relative = trends[index]
-          .evaluate(timestamp, row)
+          .evaluate(self.timestamp, row)
           .map_err(|_| SimulationError::NonFiniteResult { row, sample: 0 })?;
         scaling.restore_trend(relative).map_err(failed)?
       }
       (DrawTrends::Flat, PosteriorTrend::Flat { scaling }) => scaling
         .restore_trend(draws.draw(index)[0])
         .map_err(failed)?,
-      (
-        DrawTrends::Logistic(trends),
-        PosteriorTrend::Logistic {
-          time_origin,
-          time_scale,
-          ..
-        },
-      ) => trends[index]
-        .eta((timestamp - time_origin) / time_scale)
+      (DrawTrends::Logistic(trends), PosteriorTrend::Logistic { .. }) => trends[index]
+        .eta(self.time)
         .map_err(|_| SimulationError::NonFiniteResult { row, sample: 0 })?,
       _ => return Err(SimulationError::InvalidModel),
     };
     let mut additive = 0.0;
     let mut multiplicative = 0.0;
 
-    for ((feature, coefficient), mode) in features
+    for ((feature, coefficient), mode) in self
+      .features
       .iter()
       .zip(draws.coefficients(index))
       .zip(draws.modes)
@@ -309,12 +342,46 @@ fn row_terms(
       }
     }
 
-    terms.trend[index] = trend;
-    terms.additive[index] = additive;
-    terms.multiplicative[index] = multiplicative;
+    Ok(RowTerms {
+      trend,
+      additive,
+      multiplicative,
+    })
   }
 
-  Ok(())
+  #[inline(always)]
+  fn draw(
+    &self,
+    draws: PosteriorDraws<'_>,
+    terms: RowTerms,
+    index: usize,
+    sample: usize,
+    shift: f64,
+    noise: f64,
+  ) -> Result<(f64, f64), SimulationError> {
+    let row = self.index;
+    let trend = match draws.trend {
+      PosteriorTrend::Linear { scaling, .. } => terms.trend + scaling.scale * shift,
+      PosteriorTrend::Flat { .. } => terms.trend,
+      PosteriorTrend::Logistic { capacities, .. } => {
+        self.floor + (capacities[row] - self.floor) * stable_sigmoid(terms.trend + shift)
+      }
+    };
+    let (additive, multiplicative) = match self.offsets {
+      Some((additive, multiplicative)) => (
+        terms.additive + additive[sample],
+        terms.multiplicative + multiplicative[sample],
+      ),
+      None => (terms.additive, terms.multiplicative),
+    };
+    let value = trend * (1.0 + multiplicative) + additive + draws.noise(index) * noise;
+
+    if !trend.is_finite() || !value.is_finite() {
+      return Err(SimulationError::NonFiniteResult { row, sample });
+    }
+
+    Ok((trend, value))
+  }
 }
 
 /// Validate rows and return the scaled-time horizon past the training end.
@@ -479,15 +546,48 @@ pub fn simulate_posterior(
     options,
     total,
   )?;
-  let mut paths = draw_sample_paths(sampler, total, |sample| {
-    delta_scales.get(sample / per_draw).copied().unwrap_or(0.0)
-  })?;
+  let delta_scale = |sample| delta_scales.get(sample / per_draw).copied().unwrap_or(0.0);
+  if !samples_output && sampler.prefer_one_path(total) {
+    let mut inputs = Vec::new();
+    inputs
+      .try_reserve_exact(count)
+      .map_err(|_| SimulationError::ResourceLimit)?;
 
-  let mut terms = RowTerms {
-    trend: zeroed(draws.count)?,
-    additive: zeroed(draws.count)?,
-    multiplicative: zeroed(draws.count)?,
-  };
+    for row in 0..count {
+      let input = PreparedRow::new(draws, rows, row, total)?;
+      inputs.push((input, Ok(RowTerms::default())));
+    }
+
+    return draw_one_path_at_a_time(
+      sampler,
+      total,
+      options.interval_width,
+      delta_scale,
+      |row, sample, path, noise| {
+        let index = sample / per_draw;
+        let (input, terms) = &mut inputs[row];
+        if sample % per_draw == 0 {
+          *terms = input.terms(draws, &trends, index);
+        }
+
+        input.draw(
+          draws,
+          (*terms)?,
+          index,
+          sample,
+          path.shift(input.time),
+          noise,
+        )
+      },
+    )
+    .map(PosteriorSimulation::Intervals);
+  }
+
+  let mut paths = draw_sample_paths(sampler, total, delta_scale)?;
+  let mut terms = Vec::new();
+  terms
+    .try_reserve_exact(draws.count)
+    .map_err(|_| SimulationError::ResourceLimit)?;
   let mut trend_row = zeroed(total)?;
   let mut value_row = zeroed(total)?;
   let mut output = if samples_output {
@@ -507,61 +607,20 @@ pub fn simulate_posterior(
       values,
     })
   };
-  let features = draws.modes.len();
 
-  for (row, &timestamp) in rows.timestamps.iter().enumerate() {
-    row_terms(
-      &draws,
-      &trends,
-      timestamp,
-      &rows.features[row * features..(row + 1) * features],
-      row,
-      &mut terms,
-    )?;
+  for row in 0..count {
+    let input = PreparedRow::new(draws, rows, row, total)?;
+    terms.clear();
 
-    let time = draws
-      .time_bounds()
-      .map_or(0.0, |(origin, scale, _)| (timestamp - origin) / scale);
-    let floor = match draws.trend {
-      PosteriorTrend::Logistic {
-        scaling, floors, ..
-      } => scaling
-        .row_floor(floors, row)
-        .map_err(|_| SimulationError::InvalidModel)?,
-      _ => 0.0,
-    };
-    let offsets = rows.offsets.and_then(|offsets| {
-      let start = offsets.rows.binary_search(&row).ok()? * total;
+    for index in 0..draws.count {
+      terms.push(input.terms(draws, &trends, index)?);
+    }
 
-      Some((
-        &offsets.additive[start..start + total],
-        &offsets.multiplicative[start..start + total],
-      ))
-    });
     let (events, noise) = paths.split();
-
     for (sample, noise) in noise.iter_mut().enumerate() {
-      let draw = sample / per_draw;
-      let shift = events.shift(sample, time);
-      let trend = match draws.trend {
-        PosteriorTrend::Linear { scaling, .. } => terms.trend[draw] + scaling.scale * shift,
-        PosteriorTrend::Flat { .. } => terms.trend[draw],
-        PosteriorTrend::Logistic { capacities, .. } => {
-          floor + (capacities[row] - floor) * stable_sigmoid(terms.trend[draw] + shift)
-        }
-      };
-      let (additive, multiplicative) = match offsets {
-        Some((additive, multiplicative)) => (
-          terms.additive[draw] + additive[sample],
-          terms.multiplicative[draw] + multiplicative[sample],
-        ),
-        None => (terms.additive[draw], terms.multiplicative[draw]),
-      };
-      let value = trend * (1.0 + multiplicative) + additive + draws.noise(draw) * noise.normal();
-
-      if !trend.is_finite() || !value.is_finite() {
-        return Err(SimulationError::NonFiniteResult { row, sample });
-      }
+      let index = sample / per_draw;
+      let shift = events.shift(sample, input.time);
+      let (trend, value) = input.draw(draws, terms[index], index, sample, shift, noise.normal())?;
 
       trend_row[sample] = trend;
       value_row[sample] = value;
@@ -573,11 +632,13 @@ pub fn simulate_posterior(
         samples.value[row * total..(row + 1) * total].copy_from_slice(&value_row);
       }
       PosteriorSimulation::Intervals(intervals) => {
-        for draws in [&mut trend_row, &mut value_row] {
-          let (lower, upper) = row_interval(draws, options.interval_width, row)?;
-          intervals.values.push(lower);
-          intervals.values.push(upper);
-        }
+        append_row_intervals(
+          &mut intervals.values,
+          &mut trend_row,
+          &mut value_row,
+          options.interval_width,
+          row,
+        )?;
       }
     }
   }

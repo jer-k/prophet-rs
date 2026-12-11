@@ -13,6 +13,11 @@ const MAX_INTERVAL_CELLS: usize = 500_000_000;
 const MAX_NEW_EVENTS: usize = 24_000_000;
 const MAX_POISSON_STEPS: usize = 2 * MAX_NEW_EVENTS;
 
+#[cfg(test)]
+thread_local! {
+  pub(crate) static PEAK_EVENT_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Checked linear/flat MAP trend state borrowed for one simulation request.
 #[derive(Clone, Copy)]
 pub enum SimulationTrend<'a> {
@@ -77,6 +82,17 @@ pub struct SampleOffsets<'a> {
   pub rows: &'a [usize],
   pub additive: &'a [f64],
   pub multiplicative: &'a [f64],
+}
+
+impl<'a> SampleOffsets<'a> {
+  pub(crate) fn for_row(self, row: usize, samples: usize) -> Option<(&'a [f64], &'a [f64])> {
+    let start = self.rows.binary_search(&row).ok()? * samples;
+
+    Some((
+      &self.additive[start..start + samples],
+      &self.multiplicative[start..start + samples],
+    ))
+  }
 }
 
 /// Explicit local simulation options; `seed` zero and `samples` one are valid.
@@ -452,6 +468,18 @@ fn path_shift(time: f64, events: &[PathEvent], cumulative: bool) -> f64 {
   }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SamplePath<'a> {
+  events: &'a [PathEvent],
+  cumulative: bool,
+}
+
+impl SamplePath<'_> {
+  pub(crate) fn shift(self, time: f64) -> f64 {
+    path_shift(time, self.events, self.cumulative)
+  }
+}
+
 impl SamplePaths {
   /// Each sample's future changes beside its mutable noise stream.
   pub(crate) fn split(&mut self) -> (SampleEvents<'_>, &mut [SimulationRng]) {
@@ -517,7 +545,7 @@ impl PathSampler {
     })
   }
 
-  fn prefer_one_path(&self, samples: usize) -> bool {
+  pub(crate) fn prefer_one_path(&self, samples: usize) -> bool {
     // Keeping two draws per row costs less than holding every expected event.
     samples > 1 && self.expected > self.process.rows as f64
   }
@@ -550,6 +578,9 @@ impl PathSampler {
         .try_reserve_exact(capacity - start)
         .map_err(|_| SimulationError::ResourceLimit)?;
     }
+
+    #[cfg(test)]
+    PEAK_EVENT_CAPACITY.with(|peak| peak.set(peak.get().max(events.capacity())));
 
     for _ in 0..changes {
       events.push(PathEvent {
@@ -664,14 +695,9 @@ impl<'a> PreparedRow<'a> {
         .map_err(|_| SimulationError::InvalidModel)?,
       _ => 0.0,
     };
-    let offsets = rows.offsets.and_then(|offsets| {
-      let start = offsets.rows.binary_search(&row).ok()? * samples;
-
-      Some((
-        &offsets.additive[start..start + samples],
-        &offsets.multiplicative[start..start + samples],
-      ))
-    });
+    let offsets = rows
+      .offsets
+      .and_then(|offsets| offsets.for_row(row, samples));
 
     Ok(Self {
       time,
@@ -687,7 +713,7 @@ impl<'a> PreparedRow<'a> {
     row: usize,
     sample: usize,
     shift: f64,
-    noise: &mut SimulationRng,
+    noise: f64,
   ) -> Result<(f64, f64), SimulationError> {
     let rows = prepared.rows;
     let fixed = prepared.baseline[row];
@@ -708,7 +734,7 @@ impl<'a> PreparedRow<'a> {
       ),
       None => (rows.additive[row], rows.multiplicative[row]),
     };
-    let value = trend * (1.0 + multiplicative) + additive + prepared.noise_scale * noise.normal();
+    let value = trend * (1.0 + multiplicative) + additive + prepared.noise_scale * noise;
 
     if !trend.is_finite() || !value.is_finite() {
       return Err(SimulationError::NonFiniteResult { row, sample });
@@ -731,7 +757,7 @@ fn draw_row(
 
   for (sample, noise) in noise.iter_mut().enumerate() {
     let shift = events.shift(sample, row_input.time);
-    let (trend, value) = row_input.draw(prepared, row, sample, shift, noise)?;
+    let (trend, value) = row_input.draw(prepared, row, sample, shift, noise.normal())?;
 
     trend_draws[sample] = trend;
     value_draws[sample] = value;
@@ -780,59 +806,74 @@ pub fn simulate_map(
 pub use simulate_map as simulate_linear_flat;
 
 /// Keep only the current path when there are more events per sample than forecast rows.
-fn draw_one_path_at_a_time(
-  prepared: &PreparedSimulation<'_>,
+pub(crate) fn draw_one_path_at_a_time(
   mut sampler: PathSampler,
   samples: usize,
-) -> Result<PredictiveSamples, SimulationError> {
-  let count = prepared.rows.timestamps.len();
+  width: f64,
+  delta_scale: impl Fn(usize) -> f64,
+  mut draw: impl FnMut(usize, usize, SamplePath<'_>, f64) -> Result<(f64, f64), SimulationError>,
+) -> Result<PredictiveIntervals, SimulationError> {
+  let count = sampler.process.rows;
   let cells = checked_sample_cells(count, samples)?;
   let mut trend_draws = zeroed(cells)?;
   let mut value_draws = zeroed(cells)?;
-  let mut inputs = Vec::new();
-  inputs
-    .try_reserve_exact(count)
-    .map_err(|_| SimulationError::ResourceLimit)?;
-
-  for row in 0..count {
-    inputs.push(PreparedRow::new(prepared, row, samples)?);
-  }
-
   let mut events = Vec::new();
   let mut first_failure = None;
 
   for sample in 0..samples {
     events.clear();
-    sampler.draw(&mut events, sample, || prepared.delta_scale)?;
+    sampler.draw(&mut events, sample, || delta_scale(sample))?;
+    let path = SamplePath {
+      events: &events,
+      cumulative: sampler.cumulative,
+    };
 
-    for (row, input) in inputs.iter().enumerate() {
-      let shift = path_shift(input.time, &events, sampler.cumulative);
-
-      match input.draw(prepared, row, sample, shift, &mut sampler.rng) {
+    for row in 0..count {
+      match draw(row, sample, path, sampler.rng.normal()) {
         Ok((trend, value)) => {
           let index = row * samples + sample;
           trend_draws[index] = trend;
           value_draws[index] = value;
         }
         Err(error) => {
-          // Keep the same first failure as the row-major loop.
-          if first_failure.is_none_or(|(first_row, _)| row < first_row) {
-            first_failure = Some((row, error));
+          // Row preparation can fail at a later draw but precedes sampling that row.
+          let failed_sample = match error {
+            SimulationError::NonFiniteResult { sample, .. } => sample,
+            _ => 0,
+          };
+          if first_failure.is_none_or(|(first, _)| (row, failed_sample) < first) {
+            first_failure = Some(((row, failed_sample), error));
           }
         }
       }
     }
   }
 
-  if let Some((_, error)) = first_failure {
-    return Err(error);
+  let mut values = Vec::new();
+  values
+    .try_reserve_exact(count * 4)
+    .map_err(|_| SimulationError::ResourceLimit)?;
+
+  for row in 0..count {
+    if let Some(((failed_row, _), error)) = first_failure
+      && row == failed_row
+    {
+      return Err(error);
+    }
+
+    let cells = row * samples..(row + 1) * samples;
+    append_row_intervals(
+      &mut values,
+      &mut trend_draws[cells.clone()],
+      &mut value_draws[cells],
+      width,
+      row,
+    )?;
   }
 
-  Ok(PredictiveSamples {
+  Ok(PredictiveIntervals {
     rows: count,
-    samples,
-    trend: trend_draws,
-    value: value_draws,
+    values,
   })
 }
 
@@ -848,9 +889,25 @@ pub fn simulate_intervals(
   let count = rows.timestamps.len();
   let sampler = prepared.sampler(options)?;
   if sampler.prefer_one_path(options.samples) {
-    let draws = draw_one_path_at_a_time(&prepared, sampler, options.samples)?;
+    let mut inputs = Vec::new();
+    inputs
+      .try_reserve_exact(count)
+      .map_err(|_| SimulationError::ResourceLimit)?;
 
-    return reduce_intervals(&draws, options.interval_width);
+    for row in 0..count {
+      inputs.push(PreparedRow::new(&prepared, row, options.samples)?);
+    }
+
+    return draw_one_path_at_a_time(
+      sampler,
+      options.samples,
+      options.interval_width,
+      |_| prepared.delta_scale,
+      |row, sample, path, noise| {
+        let input = &inputs[row];
+        input.draw(&prepared, row, sample, path.shift(input.time), noise)
+      },
+    );
   }
 
   let mut paths = draw_sample_paths(sampler, options.samples, |_| prepared.delta_scale)?;
@@ -871,17 +928,34 @@ pub fn simulate_intervals(
       &mut value_draws,
     )?;
 
-    for draws in [&mut trend_draws, &mut value_draws] {
-      let (lower, upper) = row_interval(draws, options.interval_width, row)?;
-      values.push(lower);
-      values.push(upper);
-    }
+    append_row_intervals(
+      &mut values,
+      &mut trend_draws,
+      &mut value_draws,
+      options.interval_width,
+      row,
+    )?;
   }
 
   Ok(PredictiveIntervals {
     rows: count,
     values,
   })
+}
+
+pub(crate) fn append_row_intervals(
+  values: &mut Vec<f64>,
+  trend: &mut [f64],
+  observations: &mut [f64],
+  width: f64,
+  row: usize,
+) -> Result<(), SimulationError> {
+  for draws in [trend, observations] {
+    let (lower, upper) = row_interval(draws, width, row)?;
+    values.extend([lower, upper]);
+  }
+
+  Ok(())
 }
 
 /// Return equal-tailed bounds, using the row as scratch space.

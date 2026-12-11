@@ -2010,6 +2010,65 @@ fn bounds_holiday_columns_by_the_fit_workspace() {
 }
 
 #[test]
+fn constant_holiday_fits_only_check_sampler_settings() {
+  let dates = days(0..2);
+  let rows = Rows::new(&dates);
+  let settings = Sampling::new(10_000, 0);
+
+  for growth in [Growth::Linear, Growth::Flat] {
+    let mut prophet = Prophet {
+      growth,
+      sampling: Some(settings),
+      holidays: vec![Holiday {
+        upper_window: 99,
+        ..Holiday::new("event", vec![dates[0]])
+      }],
+      ..Prophet::default()
+    };
+
+    let fitted = prophet.fit(&rows, &[4.0; 2]).unwrap();
+    assert_eq!(fitted.posterior.unwrap().count, 1);
+
+    prophet.sampling = Some(Sampling {
+      chains: 0,
+      ..settings
+    });
+    assert_eq!(
+      prophet.fit(&rows, &[4.0; 2]).unwrap_err(),
+      Error::Sampling(McmcError::SamplingLimit)
+    );
+  }
+}
+
+#[test]
+fn holiday_fit_precheck_includes_the_full_trend_design() {
+  let changepoints = [0.0; 25];
+  let mut values = vec![4.0; 350_000];
+
+  for growth in [Growth::Linear, Growth::Flat] {
+    for sampling in [None, Some(Sampling::new(2, 0))] {
+      let prophet = Prophet {
+        growth,
+        sampling,
+        ..Prophet::default()
+      };
+
+      values[0] = 5.0;
+      assert_eq!(
+        prophet.check_holiday_fit_size(&[], &changepoints, &values, 25),
+        Err(Error::Fit(PiecewiseMapError::SizeOverflow))
+      );
+
+      values[0] = 4.0;
+      assert_eq!(
+        prophet.check_holiday_fit_size(&[], &changepoints, &values, 25),
+        Ok(())
+      );
+    }
+  }
+}
+
+#[test]
 fn shared_holiday_windows_fit_with_hundreds_of_dates() {
   let dates = days(0..4);
   let prophet = Prophet {

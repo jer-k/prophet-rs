@@ -15,7 +15,7 @@ use crate::logistic_map::{
   LogisticMapModel, LogisticParameters, fit_logistic_map, predict_logistic_map,
 };
 pub use crate::map_objective::MapObjectiveError;
-use crate::map_objective::stan_parameter_count;
+use crate::map_objective::{linear_design_columns, stan_parameter_count};
 pub use crate::map_uncertainty::SimulationError;
 use crate::map_uncertainty::{
   PredictiveIntervals, SimulationOptions, SimulationRows, SimulationTrend, TrendDamping,
@@ -819,14 +819,29 @@ impl Prophet {
       .ok()
       .and_then(|count| count.checked_add(additional_columns))
       .ok_or_else(too_large)?;
-    checked_element_count(values.len(), columns).map_err(|_| too_large())?;
+    let shortcut = self.growth != Growth::Logistic && is_constant_target(values);
+    let design_columns = if self.growth == Growth::Logistic {
+      columns
+    } else {
+      let points = if shortcut && self.growth == Growth::Flat {
+        0
+      } else {
+        changepoints.len()
+      };
+      // The constant shortcut keeps the trend and feature matrices separate.
+      let features = if shortcut { 0 } else { columns };
+      linear_design_columns(points, features)
+        .ok_or_else(too_large)?
+        .max(columns)
+    };
+    checked_element_count(values.len(), design_columns).map_err(|_| too_large())?;
+
+    if shortcut {
+      return self.sampling.map_or(Ok(()), Sampling::check_settings);
+    }
 
     if let Some(sampling) = self.sampling {
       return sampling.check_fit_size(self.growth, changepoints, columns);
-    }
-
-    if self.growth != Growth::Logistic && is_constant_target(values) {
-      return Ok(());
     }
 
     let parameters = stan_parameter_count(changepoints.len(), columns).ok_or_else(too_large)?;

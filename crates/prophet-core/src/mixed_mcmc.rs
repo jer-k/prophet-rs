@@ -47,7 +47,7 @@ impl McmcSettings {
     self.chains.checked_mul(self.draws)
   }
 
-  fn is_valid(self) -> bool {
+  pub(crate) fn is_valid(self) -> bool {
     (1..=MAX_CHAINS).contains(&self.chains)
       && self.draws > 0
       && self.warmup <= MAX_WARMUP

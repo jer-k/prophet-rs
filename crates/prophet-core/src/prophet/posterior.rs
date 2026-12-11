@@ -38,6 +38,14 @@ impl Sampling {
     }
   }
 
+  pub(super) fn check_settings(self) -> Result<(), Error> {
+    self
+      .sampler_settings()
+      .is_valid()
+      .then_some(())
+      .ok_or_else(|| McmcError::SamplingLimit.into())
+  }
+
   pub(super) fn check_fit_size(
     self,
     growth: Growth,

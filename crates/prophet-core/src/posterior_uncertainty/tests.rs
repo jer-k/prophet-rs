@@ -1,7 +1,8 @@
 use super::*;
 use crate::logistic_map::LogisticParameters;
 use crate::map_uncertainty::{
-  MAX_CELLS, SimulationRows, SimulationTrend, simulate_intervals, simulate_map,
+  MAX_CELLS, PEAK_EVENT_CAPACITY, SimulationRows, SimulationTrend, reduce_intervals,
+  simulate_intervals, simulate_map,
 };
 use crate::target_scaling::{LogisticScaling, ScalingMode};
 
@@ -423,4 +424,79 @@ fn long_horizon_intervals_match_a_single_map_draw() {
   .unwrap();
 
   assert_eq!(posterior.values, map.values);
+}
+
+#[test]
+fn sparse_posterior_intervals_keep_one_path_and_preserve_bound_bits() {
+  let values = [LINEAR_DRAW, [3.0, 0.0, 0.5, 0.2, -0.3, 0.2]].concat();
+  let draws = linear_draws(&values);
+
+  // Four rows, one changepoint, and just below or above four expected events per path.
+  for (end, requested, one_path) in [(49.0, 65, false), (51.0, 65, true), (511.0, 1, true)] {
+    let opts = options(requested);
+    let rows = PosteriorRows {
+      timestamps: &[0.0, 15.0, 25.0, end],
+      ..rows(&FEATURES)
+    };
+
+    PEAK_EVENT_CAPACITY.set(0);
+    let PosteriorSimulation::Samples(samples) =
+      simulate_posterior(draws, rows, opts, true).unwrap()
+    else {
+      panic!("expected samples");
+    };
+    let all_paths = PEAK_EVENT_CAPACITY.replace(0);
+    let expected = reduce_intervals(&samples, opts.interval_width).unwrap();
+
+    let PosteriorSimulation::Intervals(actual) =
+      simulate_posterior(draws, rows, opts, false).unwrap()
+    else {
+      panic!("expected intervals");
+    };
+    assert!(
+      actual
+        .values
+        .iter()
+        .map(|value| value.to_bits())
+        .eq(expected.values.iter().map(|value| value.to_bits()))
+    );
+
+    let interval_paths = PEAK_EVENT_CAPACITY.get();
+    if one_path {
+      assert!(
+        interval_paths < all_paths,
+        "{interval_paths} >= {all_paths}"
+      );
+    } else {
+      assert_eq!(interval_paths, all_paths);
+    }
+  }
+}
+
+#[test]
+fn sparse_posterior_intervals_report_the_first_row_major_error() {
+  let rows = PosteriorRows {
+    timestamps: &[51.0, 0.0],
+    features: &[1e308, 0.0, 0.0, 1e308],
+    offsets: Some(SampleOffsets {
+      rows: &[0],
+      additive: &[0.0, 1e308, 0.0, 0.0],
+      multiplicative: &[0.0; 4],
+    }),
+  };
+
+  // Row 1 fails in path 0. Row 0 fails in path 1 or while preparing the second draw.
+  for (slope, sample) in [(0.0, 1), (1e308, 0)] {
+    let values = [
+      [2.0, 4.0, -1.5, 0.3, 1.0, 2.0],
+      [3.0, slope, 0.5, 0.2, 0.0, 0.0],
+    ]
+    .concat();
+    let expected = SimulationError::NonFiniteResult { row: 0, sample };
+
+    for samples_output in [true, false] {
+      let result = simulate_posterior(linear_draws(&values), rows, options(3), samples_output);
+      assert_eq!(result.err(), Some(expected));
+    }
+  }
 }

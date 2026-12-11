@@ -45,6 +45,10 @@ pub enum MapObjectiveError {
   SizeOverflow,
 }
 
+pub(crate) fn linear_design_columns(changepoints: usize, features: usize) -> Option<usize> {
+  2_usize.checked_add(changepoints)?.checked_add(features)
+}
+
 pub(crate) fn stan_sigma_index(changepoints: usize) -> Option<usize> {
   2_usize.checked_add(changepoints.max(1))
 }
@@ -310,9 +314,7 @@ impl<'a> StanLinearObjective<'a> {
     changepoint_prior: f64,
   ) -> Result<Self, MapObjectiveError> {
     let changepoint_count = changepoint_times.len();
-    let column_count = changepoint_count
-      .checked_add(2)
-      .and_then(|count| count.checked_add(feature_priors.len()))
+    let column_count = linear_design_columns(changepoint_count, feature_priors.len())
       .ok_or(MapObjectiveError::SizeOverflow)?;
     let count = checked_element_count(target.len(), column_count)
       .map_err(|_| MapObjectiveError::SizeOverflow)?;
@@ -735,10 +737,8 @@ impl<'a> StanFlatObjective<'a> {
     modes: &'a [ComponentMode],
     changepoint_prior: f64,
   ) -> Result<Self, MapObjectiveError> {
-    let columns = feature_priors
-      .len()
-      .checked_add(2)
-      .ok_or(MapObjectiveError::SizeOverflow)?;
+    let columns =
+      linear_design_columns(0, feature_priors.len()).ok_or(MapObjectiveError::SizeOverflow)?;
     let count =
       checked_element_count(target.len(), columns).map_err(|_| MapObjectiveError::SizeOverflow)?;
 
@@ -749,8 +749,7 @@ impl<'a> StanFlatObjective<'a> {
       return Err(MapObjectiveError::InvalidInput);
     }
 
-    let expanded_columns = columns
-      .checked_add(changepoint_count)
+    let expanded_columns = linear_design_columns(changepoint_count, feature_priors.len())
       .ok_or(MapObjectiveError::SizeOverflow)?;
     let count = checked_element_count(target.len(), expanded_columns)
       .map_err(|_| MapObjectiveError::SizeOverflow)?;
