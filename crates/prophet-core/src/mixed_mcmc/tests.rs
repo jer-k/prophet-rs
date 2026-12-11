@@ -104,7 +104,10 @@ fn linear_posterior_centers_on_the_map_fit() {
     &feature,
     trend,
     ComponentMode::Additive,
-    settings(11),
+    McmcSettings {
+      warmup: 600,
+      ..settings(11)
+    },
     None,
   )
   .unwrap();

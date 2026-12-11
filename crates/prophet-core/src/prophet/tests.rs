@@ -347,14 +347,14 @@ fn fits_only_rows_with_present_targets() {
     (rows.clone().floor(&floor[..13]), "floor"),
     (
       Rows {
-        regressors: vec![("price", &prices[..13])],
+        regressors: BTreeMap::from([("price", &prices[..13])]),
         ..rows.clone()
       },
       "price",
     ),
     (
       Rows {
-        conditions: vec![("open", &active[..13])],
+        conditions: BTreeMap::from([("open", &active[..13])]),
         ..rows.clone()
       },
       "open",
@@ -1832,4 +1832,84 @@ fn rejects_invalid_sampling_settings_and_trend_damping() {
     assert_eq!(error, Error::SamplingWithTrendHalfLife);
     assert!(error.to_string().contains("trend half-life"));
   }
+}
+
+#[test]
+fn repeated_row_columns_take_the_latest_values() {
+  let times = days(0..3);
+  let regressors = [1.0, 2.0, 3.0];
+  let conditions = [true, false, true];
+  let rows = Rows::new(&times)
+    .regressor("price", &[])
+    .condition("winter", &[]);
+  let changed = rows
+    .clone()
+    .regressor("price", &regressors)
+    .condition("winter", &conditions);
+
+  assert_eq!(changed.column("price", None).unwrap(), &regressors);
+  assert_eq!(changed.condition_column("winter").unwrap(), &conditions);
+  assert!(matches!(
+    rows.column("price", None),
+    Err(Error::LengthMismatch { .. })
+  ));
+}
+
+#[test]
+fn rejects_holiday_windows_before_expanding_offsets() {
+  let times = days(0..20);
+  let values = sales(20);
+
+  for (lower_window, upper_window) in [(i64::MIN, i64::MAX), (i64::MIN, 0), (0, DAY_MS)] {
+    let prophet = Prophet {
+      holidays: vec![Holiday {
+        name: "sale".to_owned(),
+        dates: vec![times[2]],
+        lower_window,
+        upper_window,
+        prior_scale: None,
+      }],
+      ..Prophet::default()
+    };
+
+    assert_eq!(
+      prophet.fit(&Rows::new(&times), &values).unwrap_err(),
+      Error::Fit(PiecewiseMapError::SizeOverflow)
+    );
+  }
+}
+
+#[test]
+fn fit_predict_and_interval_errors_say_what_to_change() {
+  for (error, message) in [
+    (
+      Error::Fit(PiecewiseMapError::InsufficientObservations),
+      "the model could not be fitted: supply at least two observations with values",
+    ),
+    (
+      Error::Predict(PiecewiseMapPredictionError::InvalidTimestamp { row: 5 }),
+      "correct the forecast timestamp at row 5",
+    ),
+    (
+      Error::Intervals(SimulationError::ResourceLimit),
+      "the intervals need too much work; reduce the horizon, rows, or samples",
+    ),
+  ] {
+    assert_eq!(error.to_string(), message);
+  }
+}
+
+#[test]
+fn default_intervals_forecast_five_years_from_twenty_days() {
+  let times = days(0..20);
+  let model = Prophet::default()
+    .fit(&Rows::new(&times), &sales(20))
+    .unwrap();
+  let future = days(20..(20 + 1_825));
+  let (_, intervals) = model
+    .predict_with_intervals(&Rows::new(&future), IntervalOptions::default())
+    .unwrap();
+
+  assert_eq!(intervals.yhat_upper.len(), future.len());
+  assert!(intervals.yhat_upper[1_824] > intervals.yhat_lower[1_824]);
 }

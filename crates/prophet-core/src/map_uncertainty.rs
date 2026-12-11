@@ -2,16 +2,16 @@
 
 use crate::logistic_map::{LogisticParameters, LogisticPredictionTrend, stable_sigmoid};
 use crate::piecewise_linear::PiecewiseTrend;
-use crate::quantile::sorted_quantile;
+use crate::quantile::select_quantile;
 use crate::simulation_rng::{SamplerError, SimulationRng};
 use crate::target_scaling::{LogisticScaling, TargetScaling};
 
-pub(crate) const MAX_ROWS: usize = 10_000;
-pub(crate) const MAX_SAMPLES: usize = 2_048;
-pub(crate) const MAX_CELLS: usize = 1_000_000;
-const MAX_NEW_EVENTS: usize = 1_000_000;
-const MAX_POISSON_STEPS: usize = 2_000_000;
-const MAX_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_ROWS: usize = 250_000;
+pub(crate) const MAX_SAMPLES: usize = 50_000;
+pub(crate) const MAX_CELLS: usize = 32_000_000;
+const MAX_INTERVAL_CELLS: usize = 500_000_000;
+const MAX_NEW_EVENTS: usize = 24_000_000;
+const MAX_POISSON_STEPS: usize = 2 * MAX_NEW_EVENTS;
 
 /// Checked linear/flat MAP trend state borrowed for one simulation request.
 #[derive(Clone, Copy)]
@@ -103,6 +103,7 @@ pub struct PredictiveIntervals {
 
 /// Expected invalid input, bounded resource or numerical failure; never partial success.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SimulationError {
   InvalidShape,
   InvalidOptions,
@@ -113,28 +114,32 @@ pub enum SimulationError {
 
 pub fn checked_cells(rows: usize, samples: usize) -> Result<usize, SimulationError> {
   checked_interval_budget(rows, samples)?;
+  checked_sample_cells(rows, samples)
+}
 
-  let cells = rows
+pub(crate) fn checked_sample_cells(rows: usize, samples: usize) -> Result<usize, SimulationError> {
+  rows
     .checked_mul(samples)
-    .ok_or(SimulationError::ResourceLimit)?;
-  let sample_bytes = cells
-    .checked_mul(2 * size_of::<f64>())
-    .ok_or(SimulationError::ResourceLimit)?;
-  let scratch_bytes = rows
-    .checked_mul(4 * size_of::<f64>())
-    .and_then(|bytes| bytes.checked_add(samples * size_of::<f64>()))
-    .ok_or(SimulationError::ResourceLimit)?;
+    .filter(|&cells| cells <= MAX_CELLS)
+    .ok_or(SimulationError::ResourceLimit)
+}
 
-  if cells > MAX_CELLS || sample_bytes + scratch_bytes > MAX_WORKSPACE_BYTES {
+pub fn checked_interval_budget(rows: usize, samples: usize) -> Result<(), SimulationError> {
+  if samples > MAX_SAMPLES {
     return Err(SimulationError::ResourceLimit);
   }
 
-  Ok(cells)
+  checked_interval_work(rows, samples)
 }
 
-/// Interval output holds one row of draws at a time, so only rows and samples are bounded.
-pub fn checked_interval_budget(rows: usize, samples: usize) -> Result<(), SimulationError> {
-  if rows > MAX_ROWS || samples == 0 || samples > MAX_SAMPLES {
+/// Interval output holds one row of draws at a time. Bound total simulation work separately.
+pub(crate) fn checked_interval_work(rows: usize, samples: usize) -> Result<(), SimulationError> {
+  if rows > MAX_ROWS
+    || samples == 0
+    || rows
+      .checked_mul(samples)
+      .is_none_or(|cells| cells > MAX_INTERVAL_CELLS)
+  {
     return Err(SimulationError::ResourceLimit);
   }
 
@@ -145,11 +150,18 @@ fn finite_scaling(scaling: TargetScaling) -> bool {
   scaling.offset.is_finite() && scaling.scale.is_finite() && scaling.scale > 0.0
 }
 
-pub(crate) fn future_shift(time: f64, events: &[(f64, f64)]) -> f64 {
+#[derive(Clone, Copy)]
+struct PathEvent {
+  time: f64,
+  slope: f64,
+  shift: f64,
+}
+
+fn future_shift(time: f64, events: &[PathEvent]) -> f64 {
   events
     .iter()
-    .filter(|event| time > event.0)
-    .map(|event| event.1 * (time - event.0))
+    .take_while(|event| time > event.time)
+    .map(|event| event.slope * (time - event.time))
     .sum()
 }
 
@@ -348,10 +360,6 @@ fn prepare<'a>(
 
   let (rate, delta_scale) = match model {
     SimulationTrend::Linear { trend, scaling } if horizon > 0.0 => {
-      if horizon > 20.0 || (trend.deltas.len() as f64) * horizon > 256.0 {
-        return Err(SimulationError::ResourceLimit);
-      }
-
       let sum: f64 = trend
         .deltas
         .iter()
@@ -371,10 +379,6 @@ fn prepare<'a>(
       (trend.deltas.len() as f64, scale)
     }
     SimulationTrend::Logistic { parameters, .. } if horizon > 0.0 => {
-      if horizon > 20.0 || (parameters.deltas.len() as f64) * horizon > 256.0 {
-        return Err(SimulationError::ResourceLimit);
-      }
-
       let mean = if parameters.deltas.is_empty() {
         0.0
       } else {
@@ -407,22 +411,35 @@ fn prepare<'a>(
 
 /// Each sample's sorted future slope changes and the RNG state that starts its row noise.
 pub(crate) struct SamplePaths {
-  pub(crate) events: Vec<(f64, f64)>,
-  pub(crate) offsets: Vec<usize>,
-  pub(crate) noise: Vec<SimulationRng>,
+  events: Vec<PathEvent>,
+  offsets: Vec<usize>,
+  noise: Vec<SimulationRng>,
+  cumulative: bool,
 }
 
 /// Every sample's future changes, borrowed apart from the noise streams.
 #[derive(Clone, Copy)]
 pub(crate) struct SampleEvents<'a> {
-  events: &'a [(f64, f64)],
+  events: &'a [PathEvent],
   offsets: &'a [usize],
+  cumulative: bool,
 }
 
-impl<'a> SampleEvents<'a> {
-  /// One sample's future changes as `(time, slope change)`, sorted by time.
-  pub(crate) fn get(self, sample: usize) -> &'a [(f64, f64)] {
-    &self.events[self.offsets[sample]..self.offsets[sample + 1]]
+impl SampleEvents<'_> {
+  pub(crate) fn shift(self, sample: usize, time: f64) -> f64 {
+    if time <= 1.0 {
+      return 0.0;
+    }
+
+    let events = &self.events[self.offsets[sample]..self.offsets[sample + 1]];
+    if self.cumulative {
+      let active = events.partition_point(|event| time > event.time);
+      events[..active]
+        .last()
+        .map_or(0.0, |event| event.shift + event.slope * (time - event.time))
+    } else {
+      future_shift(time, events)
+    }
   }
 }
 
@@ -433,6 +450,7 @@ impl SamplePaths {
       SampleEvents {
         events: &self.events,
         offsets: &self.offsets,
+        cumulative: self.cumulative,
       },
       self.noise.as_mut_slice(),
     )
@@ -460,12 +478,27 @@ pub(crate) fn draw_sample_paths(
   samples: usize,
   delta_scale: impl Fn(usize) -> f64,
 ) -> Result<SamplePaths, SimulationError> {
+  let expected = if process.rate > 0.0 {
+    process.rate * process.horizon
+  } else {
+    0.0
+  };
+  if !expected.is_finite() || expected * samples as f64 > MAX_NEW_EVENTS as f64 {
+    return Err(SimulationError::ResourceLimit);
+  }
+
+  // Keep the original addition order through the previously supported rates.
+  // For longer paths, store the running slope and shift to avoid rescanning events.
+  let cumulative = expected > 256.0;
   let mut rng = SimulationRng::new(seed);
-  let mut events = Vec::<(f64, f64)>::new();
+  let mut events = Vec::new();
   let mut offsets = Vec::new();
   let mut noise = Vec::new();
   let mut remaining_steps = MAX_POISSON_STEPS;
 
+  events
+    .try_reserve_exact((expected * samples as f64) as usize)
+    .map_err(|_| SimulationError::ResourceLimit)?;
   offsets
     .try_reserve_exact(samples + 1)
     .map_err(|_| SimulationError::ResourceLimit)?;
@@ -479,25 +512,46 @@ pub(crate) fn draw_sample_paths(
 
     if process.rate > 0.0 {
       let changes = rng
-        .poisson(process.rate * process.horizon, &mut remaining_steps)
+        .poisson(expected, &mut remaining_steps)
         .map_err(|error| sampler_failure(error, sample))?;
 
       if changes > MAX_NEW_EVENTS - start {
         return Err(SimulationError::ResourceLimit);
       }
-      events
-        .try_reserve(changes)
-        .map_err(|_| SimulationError::ResourceLimit)?;
+      if start + changes > events.capacity() {
+        let capacity = (2 * events.capacity())
+          .min(MAX_NEW_EVENTS)
+          .max(start + changes);
+        events
+          .try_reserve_exact(capacity - start)
+          .map_err(|_| SimulationError::ResourceLimit)?;
+      }
 
       for _ in 0..changes {
-        events.push((1.0 + process.horizon * rng.uniform(), 0.0));
+        events.push(PathEvent {
+          time: 1.0 + process.horizon * rng.uniform(),
+          slope: 0.0,
+          shift: 0.0,
+        });
       }
-      events[start..].sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+      events[start..].sort_unstable_by(|left, right| left.time.total_cmp(&right.time));
 
       let scale = delta_scale(sample);
+      let mut prev = PathEvent {
+        time: 1.0,
+        slope: 0.0,
+        shift: 0.0,
+      };
 
       for event in &mut events[start..] {
-        event.1 = rng.laplace(scale);
+        let change = rng.laplace(scale);
+        event.slope = change;
+
+        if cumulative {
+          event.shift = prev.shift + prev.slope * (event.time - prev.time);
+          event.slope += prev.slope;
+          prev = *event;
+        }
       }
     }
 
@@ -510,6 +564,7 @@ pub(crate) fn draw_sample_paths(
     events,
     offsets,
     noise,
+    cumulative,
   })
 }
 
@@ -572,7 +627,7 @@ fn draw_row(
   let (events, noise) = paths.split();
 
   for (sample, noise) in noise.iter_mut().enumerate() {
-    let shift = future_shift(time, events.get(sample));
+    let shift = events.shift(sample, time);
     let trend = match prepared.model {
       SimulationTrend::Linear { scaling, .. } => fixed + scaling.scale * shift,
       SimulationTrend::Flat { .. } => fixed,
@@ -680,7 +735,7 @@ pub fn simulate_intervals(
   })
 }
 
-/// Sort one row's draws in place and return its equal-tailed `[lower, upper]` bounds.
+/// Return equal-tailed bounds, using the row as scratch space.
 pub(crate) fn row_interval(
   draws: &mut [f64],
   width: f64,
@@ -690,9 +745,8 @@ pub(crate) fn row_interval(
     return Err(SimulationError::NonFiniteResult { row, sample: 0 });
   }
 
-  draws.sort_unstable_by(f64::total_cmp);
-  let lower = sorted_quantile(draws, (1.0 - width) / 2.0);
-  let upper = sorted_quantile(draws, (1.0 + width) / 2.0);
+  let lower = select_quantile(draws, (1.0 - width) / 2.0);
+  let upper = select_quantile(draws, (1.0 + width) / 2.0);
 
   if !lower.is_finite() || !upper.is_finite() || lower > upper {
     return Err(SimulationError::NonFiniteResult { row, sample: 0 });
@@ -1029,12 +1083,16 @@ mod tests {
       let changes = rng
         .poisson(prepared.rate * prepared.horizon, &mut steps)
         .unwrap();
-      let mut events: Vec<(f64, f64)> = (0..changes)
-        .map(|_| (1.0 + prepared.horizon * rng.uniform(), 0.0))
+      let mut events: Vec<PathEvent> = (0..changes)
+        .map(|_| PathEvent {
+          time: 1.0 + prepared.horizon * rng.uniform(),
+          slope: 0.0,
+          shift: 0.0,
+        })
         .collect();
-      events.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+      events.sort_unstable_by(|left, right| left.time.total_cmp(&right.time));
       for event in &mut events {
-        event.1 = rng.laplace(prepared.delta_scale);
+        event.slope = rng.laplace(prepared.delta_scale);
       }
 
       for row in 0..count {
@@ -1093,11 +1151,11 @@ mod tests {
         .values
     );
 
-    let timestamps: Vec<f64> = (0..1_001).map(|row| 5.0 + row as f64 * 0.02).collect();
-    let zeros = vec![0.0; timestamps.len()];
+    let timestamps = [5.0; 1_000];
+    let zeros = [0.0; 1_000];
     let large = rows(&timestamps, &zeros, &zeros);
     let options = SimulationOptions {
-      samples: 1_000,
+      samples: MAX_CELLS / timestamps.len() + 1,
       ..OPTIONS
     };
 
@@ -1105,9 +1163,7 @@ mod tests {
       simulate_map(model, 0.2, large, options),
       Err(SimulationError::ResourceLimit)
     ));
-    let intervals = simulate_intervals(model, 0.2, large, options).unwrap();
-    assert_eq!(intervals.rows, 1_001);
-    assert_eq!(intervals.values.len(), 4 * 1_001);
+    assert!(checked_interval_budget(large.timestamps.len(), options.samples).is_ok());
   }
 
   #[test]
@@ -1128,7 +1184,11 @@ mod tests {
 
   #[test]
   fn forced_future_changes_are_continuous_at_the_training_end_and_event() {
-    let events = [(1.25, -0.5), (1.75, 0.25)];
+    let events = [(1.25, -0.5), (1.75, 0.25)].map(|(time, slope)| PathEvent {
+      time,
+      slope,
+      shift: 0.0,
+    });
 
     assert_eq!(future_shift(1.0, &events), 0.0);
     assert_eq!(future_shift(1.25, &events), 0.0);
@@ -1175,6 +1235,37 @@ mod tests {
       assert!((trend_mean - expected_trend).abs() < 0.08, "seed {seed}");
       assert!((variance - theoretical).abs() < 0.12, "seed {seed}");
     }
+  }
+
+  #[test]
+  fn long_horizon_width_matches_the_compound_poisson_normal_limit() {
+    let trend = linear(vec![0.5]);
+    let horizon = 350.0;
+    let intervals = simulate_intervals(
+      SimulationTrend::Linear {
+        trend: &trend,
+        scaling: SCALING,
+      },
+      0.2,
+      rows(&[(horizon + 1.0) * trend.time_scale], &[0.0], &[0.0]),
+      SimulationOptions {
+        seed: 42,
+        samples: 10_000,
+        interval_width: 0.8,
+      },
+    )
+    .unwrap();
+
+    // With 350 expected changes, the central interval is close to normal.
+    let b = 0.5 / SCALING.scale + 1e-8;
+    let variance = SCALING.scale.powi(2) * 2.0 * b.powi(2) * horizon.powi(3) / 3.0;
+    let expected_width = 2.0 * 1.281_551_566 * variance.sqrt();
+    let width = intervals.values[1] - intervals.values[0];
+    println!(
+      "long-horizon trend interval width {width:.2}, normal approximation {expected_width:.2}"
+    );
+
+    assert!((width / expected_width - 1.0).abs() < 0.03);
   }
 
   #[test]
@@ -1306,21 +1397,21 @@ mod tests {
   #[test]
   fn invalid_shapes_and_budgets_fail_before_sampling() {
     assert_eq!(
-      checked_cells(10_001, 1),
+      checked_cells(MAX_ROWS + 1, 1),
       Err(SimulationError::ResourceLimit)
     );
     assert_eq!(
-      checked_cells(500, 2_048),
+      checked_cells(MAX_CELLS / 10_000 + 1, 10_000),
       Err(SimulationError::ResourceLimit)
     );
-    assert_eq!(checked_interval_budget(500, 2_048), Ok(()));
-    assert_eq!(checked_interval_budget(10_000, 2_048), Ok(()));
+    assert_eq!(checked_interval_budget(500, 10_000), Ok(()));
+    assert_eq!(checked_interval_budget(50_000, 10_000), Ok(()));
     assert_eq!(
-      checked_interval_budget(10_001, 1),
+      checked_interval_budget(MAX_ROWS + 1, 1),
       Err(SimulationError::ResourceLimit)
     );
     assert_eq!(
-      checked_interval_budget(1, 2_049),
+      checked_interval_budget(1, MAX_SAMPLES + 1),
       Err(SimulationError::ResourceLimit)
     );
 
@@ -1478,20 +1569,19 @@ mod tests {
       ));
     }
 
-    // Offsets are held in full, so interval output bounds them like sample output.
-    let timestamps: Vec<f64> = (0..1_001).map(|row| row as f64).collect();
-    let zeros = vec![0.0; timestamps.len()];
-    let offset_rows: Vec<usize> = (0..1_001).collect();
+    // Reject oversize offsets before examining their data.
+    let timestamps = [5.0; 1_000];
+    let zeros = [0.0; 1_000];
+    let offset_rows: Vec<usize> = (0..timestamps.len()).collect();
     let options = SimulationOptions {
-      samples: 1_000,
+      samples: MAX_CELLS / timestamps.len() + 1,
       ..OPTIONS
     };
-    let large = vec![0.0; 1_001 * 1_000];
     let input = SimulationRows {
       offsets: Some(SampleOffsets {
         rows: &offset_rows,
-        additive: &large,
-        multiplicative: &large,
+        additive: &[],
+        multiplicative: &[],
       }),
       ..rows(&timestamps, &zeros, &zeros)
     };

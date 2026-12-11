@@ -103,6 +103,7 @@ pub struct NutsChain {
 
 /// Why sampling couldn't finish. Rejected proposals are not errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum NutsError {
   /// The settings, chain count or initial state is malformed.
   InvalidConfiguration,

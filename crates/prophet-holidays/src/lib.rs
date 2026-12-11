@@ -39,6 +39,7 @@ const LAST_YEAR: i64 = 2060;
 
 /// Why a country calendar could not be selected.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
   UnknownCountry(String),
   EmptyHistory,

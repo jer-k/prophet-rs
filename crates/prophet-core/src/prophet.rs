@@ -160,8 +160,8 @@ pub enum Changepoints {
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
   pub(crate) timestamps: &'a [i64],
-  regressors: Vec<(&'a str, &'a [f64])>,
-  conditions: Vec<(&'a str, &'a [bool])>,
+  regressors: BTreeMap<&'a str, &'a [f64]>,
+  conditions: BTreeMap<&'a str, &'a [bool]>,
   capacity: Option<&'a [f64]>,
   floor: Option<&'a [f64]>,
 }
@@ -175,16 +175,17 @@ impl<'a> Rows<'a> {
     }
   }
 
+  /// Supply one value per row, replacing any column with the same name.
   #[must_use]
   pub fn regressor(mut self, name: &'a str, values: &'a [f64]) -> Self {
-    self.regressors.push((name, values));
+    self.regressors.insert(name, values);
     self
   }
 
-  /// Supply a named seasonality condition with one boolean per row.
+  /// Supply one boolean per row, replacing any condition with the same name.
   #[must_use]
   pub fn condition(mut self, name: &'a str, values: &'a [bool]) -> Self {
-    self.conditions.push((name, values));
+    self.conditions.insert(name, values);
     self
   }
 
@@ -225,9 +226,8 @@ impl<'a> Rows<'a> {
   pub(crate) fn column(&self, name: &str, order: Option<&[usize]>) -> Result<&'a [f64], Error> {
     let values = self
       .regressors
-      .iter()
-      .find(|(candidate, _)| *candidate == name)
-      .map(|(_, values)| *values)
+      .get(name)
+      .copied()
       .ok_or_else(|| Error::MissingRegressor(name.to_owned()))?;
 
     self.check_column(name, values, order, || {
@@ -261,9 +261,8 @@ impl<'a> Rows<'a> {
   pub(crate) fn condition_column(&self, name: &str) -> Result<&'a [bool], Error> {
     let values = self
       .conditions
-      .iter()
-      .find(|(candidate, _)| *candidate == name)
-      .map(|(_, values)| *values)
+      .get(name)
+      .copied()
       .ok_or_else(|| Error::MissingCondition(name.to_owned()))?;
 
     self.check_length(name, values.len())?;
@@ -312,6 +311,7 @@ pub(crate) struct LogisticBounds<'a> {
 
 /// Why a model could not be fitted or used.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
   /// A column does not have one value per timestamp.
   LengthMismatch {
@@ -382,9 +382,76 @@ impl fmt::Display for Error {
         write!(f, "name `{name}` cannot contain `{FEATURE_DELIMITER}`")
       }
       Self::InvalidName(name) => write!(f, "name `{name}` is reserved"),
-      Self::Fit(error) => write!(f, "the model could not be fitted: {error:?}"),
-      Self::Predict(error) => write!(f, "the forecast failed: {error:?}"),
-      Self::Intervals(error) => write!(f, "the uncertainty intervals failed: {error:?}"),
+      Self::Fit(error) => write!(
+        f,
+        "the model could not be fitted: {}",
+        match error {
+          PiecewiseMapError::InsufficientObservations => {
+            "supply at least two observations with values"
+          }
+          PiecewiseMapError::LengthMismatch => {
+            "supply one value per timestamp in each training column"
+          }
+          PiecewiseMapError::InvalidObservation => {
+            "check that the training values and timestamps are valid"
+          }
+          PiecewiseMapError::InvalidConfiguration => {
+            "check the growth, changepoints, seasonalities, and prior scales"
+          }
+          PiecewiseMapError::ZeroTimeRange => {
+            "supply training timestamps that span a positive time range"
+          }
+          PiecewiseMapError::SizeOverflow => {
+            "use fewer training rows, smaller holiday windows, or fewer features"
+          }
+          PiecewiseMapError::NonRepresentableScaling => {
+            "rescale the training values to a smaller numeric range"
+          }
+          PiecewiseMapError::NonFiniteResult => {
+            "rescale extreme training values or regressors before fitting"
+          }
+          PiecewiseMapError::NonConvergence => {
+            "the optimizer did not converge; simplify the model"
+          }
+          PiecewiseMapError::Optimizer(_) => "the optimizer failed; simplify the model",
+        }
+      ),
+      Self::Predict(error) => match error {
+        PiecewiseMapPredictionError::InvalidModel => {
+          f.write_str("fit a valid model before forecasting")
+        }
+        PiecewiseMapPredictionError::InvalidConfiguration => {
+          f.write_str("correct the seasonal settings before forecasting")
+        }
+        PiecewiseMapPredictionError::InvalidTimestamp { row } => {
+          write!(f, "correct the forecast timestamp at row {row}")
+        }
+        PiecewiseMapPredictionError::SizeOverflow => {
+          f.write_str("use fewer forecast rows or fewer features")
+        }
+        PiecewiseMapPredictionError::NonFiniteResult { row } => write!(
+          f,
+          "check the forecast inputs at row {row} for extreme values"
+        ),
+      },
+      Self::Intervals(error) => match error {
+        SimulationError::InvalidShape => {
+          f.write_str("supply one valid value per timestamp in each forecast column")
+        }
+        SimulationError::InvalidOptions => {
+          f.write_str("choose an interval width between zero and one and a positive sample count")
+        }
+        SimulationError::InvalidModel => {
+          f.write_str("fit a valid model before estimating uncertainty intervals")
+        }
+        SimulationError::ResourceLimit => {
+          f.write_str("the intervals need too much work; reduce the horizon, rows, or samples")
+        }
+        SimulationError::NonFiniteResult { row, sample } => write!(
+          f,
+          "check the forecast inputs at row {row} for extreme values (sample {sample})"
+        ),
+      },
     }
   }
 }
@@ -501,7 +568,7 @@ impl Prophet {
       })
       .collect::<Result<Vec<Vec<f64>>, Error>>()?;
 
-    let features = self.resolve_features(&columns)?;
+    let features = self.resolve_features(sorted.len(), &columns)?;
     let layout = Layout::new(&seasonalities, &features)?;
 
     let timestamps = as_numbers(&sorted);
@@ -619,12 +686,12 @@ impl Prophet {
         regressors: rows
           .regressors
           .iter()
-          .filter_map(|&(name, values)| Some((name, values.get(last..=last)?)))
+          .filter_map(|(&name, &values)| Some((name, values.get(last..=last)?)))
           .collect(),
         conditions: rows
           .conditions
           .iter()
-          .filter_map(|&(name, values)| Some((name, values.get(last..=last)?)))
+          .filter_map(|(&name, &values)| Some((name, values.get(last..=last)?)))
           .collect(),
         capacity: rows.capacity.and_then(|values| values.get(last..=last)),
         floor: rows.floor.and_then(|values| values.get(last..=last)),
@@ -728,10 +795,12 @@ impl Prophet {
   }
 
   /// Holiday columns in Python's order, then regressors with their training statistics.
-  fn resolve_features(&self, columns: &[Vec<f64>]) -> Result<Features, Error> {
+  fn resolve_features(&self, row_count: usize, columns: &[Vec<f64>]) -> Result<Features, Error> {
     // Python sorts holiday columns by their `name_delim_+offset` strings.
     let mut holidays = BTreeMap::new();
-    let mut holiday_priors = BTreeMap::new();
+    let mut holiday_windows: BTreeMap<&str, (f64, u64, u64)> = BTreeMap::new();
+    let mut offset_dates = 0_usize;
+    let too_large = || Error::Fit(PiecewiseMapError::SizeOverflow);
     let holiday_mode = self.holidays_mode.unwrap_or(self.seasonality_mode);
 
     for holiday in &self.holidays {
@@ -742,16 +811,57 @@ impl Prophet {
       }
 
       let prior_scale = holiday.prior_scale.unwrap_or(self.holidays_prior_scale);
-      if holiday_priors
-        .insert(holiday.name.as_str(), prior_scale)
-        .is_some_and(|previous| previous != prior_scale)
-      {
-        return Err(Error::InconsistentHolidayPrior(holiday.name.clone()));
+      let lower = holiday.lower_window.unsigned_abs();
+      let upper = holiday.upper_window.unsigned_abs();
+      let width = lower
+        .checked_add(upper)
+        .and_then(|span| span.checked_add(1))
+        .and_then(|span| usize::try_from(span).ok())
+        .ok_or_else(too_large)?;
+      let entries =
+        checked_element_count(width, holiday.dates.len().max(1)).map_err(|_| too_large())?;
+
+      offset_dates = offset_dates.checked_add(entries).ok_or_else(too_large)?;
+      match holiday_windows.entry(holiday.name.as_str()) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+          let (prior, before, after) = entry.get_mut();
+          if *prior != prior_scale {
+            return Err(Error::InconsistentHolidayPrior(holiday.name.clone()));
+          }
+
+          *before = (*before).max(lower);
+          *after = (*after).max(upper);
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+          entry.insert((prior_scale, lower, upper));
+        }
       }
+    }
+
+    // Every same-name window includes day zero, so their union is one span.
+    let holiday_columns = holiday_windows
+      .values()
+      .try_fold(0_usize, |total, &(_, before, after)| {
+        total.checked_add(usize::try_from(before + after + 1).ok()?)
+      })
+      .ok_or_else(too_large)?;
+    let feature_columns = holiday_columns
+      .checked_add(self.regressors.len())
+      .ok_or_else(too_large)?;
+    checked_element_count(row_count, feature_columns).map_err(|_| too_large())?;
+    checked_element_count(offset_dates, 1).map_err(|_| too_large())?;
+
+    for holiday in &self.holidays {
+      let invalid = || Error::InvalidHoliday(holiday.name.clone());
+      let prior_scale = holiday.prior_scale.unwrap_or(self.holidays_prior_scale);
 
       for offset in holiday.lower_window..=holiday.upper_window {
         let sign = if offset < 0 { '-' } else { '+' };
-        let key = format!("{}{FEATURE_DELIMITER}{sign}{}", holiday.name, offset.abs());
+        let key = format!(
+          "{}{FEATURE_DELIMITER}{sign}{}",
+          holiday.name,
+          offset.unsigned_abs()
+        );
         let column = holidays.entry(key).or_insert_with(|| HolidayColumn {
           name: holiday.name.clone(),
           days: BTreeSet::new(),
@@ -1270,6 +1380,7 @@ struct Prediction<'a> {
 /// One forecast value per row, in row order.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Forecast {
   /// The forecast.
   pub yhat: Vec<f64>,
@@ -1285,6 +1396,7 @@ pub struct Forecast {
 /// One named part of a forecast, additive or multiplicative as configured.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Component {
   pub name: String,
   pub values: Vec<f64>,
@@ -1294,6 +1406,7 @@ pub struct Component {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IntervalOptions {
+  /// Monte Carlo paths to request. The limit also depends on the row count and horizon.
   pub samples: usize,
   /// Share of simulated outcomes the interval covers, between zero and one.
   pub width: f64,
@@ -1313,6 +1426,7 @@ impl Default for IntervalOptions {
 /// Lower and upper bounds per row, in row order.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Intervals {
   pub yhat_lower: Vec<f64>,
   pub yhat_upper: Vec<f64>,
@@ -1329,6 +1443,7 @@ pub struct Intervals {
 /// Lower and upper bounds for a named component, in row order.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct ComponentInterval {
   pub name: String,
   pub lower: Vec<f64>,

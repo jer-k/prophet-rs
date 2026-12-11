@@ -3,6 +3,7 @@ use crate::calendar::Month;
 
 /// How to measure the distance from a cutoff to a forecast.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HorizonUnit {
   #[default]
   Elapsed,
@@ -12,6 +13,7 @@ pub enum HorizonUnit {
 /// The scores at a horizon, or at the right edge of a rolling window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct PerformanceMetrics {
   /// Elapsed milliseconds or the difference in calendar month numbers, according to the unit.
   pub horizon: i64,

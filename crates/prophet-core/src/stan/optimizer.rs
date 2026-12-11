@@ -17,6 +17,7 @@ pub struct LogDensityEvaluation {
 
 /// Ordinary failures of the pinned Stan numerical strategies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum StanOptimizerError {
   /// The state, gradient dimensions or iteration control is invalid.
   InvalidConfiguration,

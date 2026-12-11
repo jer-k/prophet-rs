@@ -57,6 +57,7 @@ pub struct CrossValidationRow {
 
 /// Why cross-validation or metric calculation failed.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
   EmptyHistory,
   InvalidHorizon,

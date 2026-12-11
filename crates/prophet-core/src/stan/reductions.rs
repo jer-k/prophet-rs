@@ -45,14 +45,9 @@ pub(crate) fn matrix_row_sum(count: usize, value: impl Fn(usize) -> f64) -> f64 
   total
 }
 
-/// `matrix_row_sum` for every column of a row-major matrix scaled by a per-row
-/// adjoint, in one row-major pass instead of one strided scan per column.
-///
-/// Column `column` accumulates exactly as
-/// `matrix_row_sum(count, |row| row_values(row)[column] * adjoint)` would, where
-/// the adjoint is `adjoints(row)[1]` for `alternate[column]` and
-/// `adjoints(row)[0]` otherwise. Each pass over a row is a plain elementwise
-/// loop, which the compiler can vectorize without reordering any sum.
+/// Reduce beta adjoints in one row-major pass. For one design column Eigen
+/// uses a dot product: scalar for the variable adjoint, packet Redux for the
+/// double-valued GLM derivative. Wider products use two-lane GEMV.
 pub(crate) fn scaled_matrix_row_sums<'a>(
   count: usize,
   alternate: &[bool],
@@ -60,6 +55,16 @@ pub(crate) fn scaled_matrix_row_sums<'a>(
   adjoints: impl Fn(usize) -> [f64; 2],
 ) -> Vec<f64> {
   let columns = alternate.len();
+  if let [multiplicative] = alternate {
+    let contribution = |row| row_values(row)[0] * adjoints(row)[usize::from(*multiplicative)];
+    let total = if *multiplicative {
+      (0..count).map(contribution).sum()
+    } else {
+      sum(count, contribution)
+    };
+    return vec![total];
+  }
+
   let end = count / 2 * 2;
   let mut even = vec![0.0; columns];
   let mut odd = vec![0.0; columns];
@@ -160,6 +165,19 @@ pub(crate) fn matrix_row_prefix_sums<const K: usize>(
   active: impl Fn(usize) -> usize,
   value: impl Fn(usize) -> [f64; K],
 ) -> Vec<[f64; K]> {
+  // Eigen uses a scalar dot for one column of a variable-adjoint product.
+  if columns <= 1 {
+    let mut totals = vec![[0.0; K]; columns];
+    for row in 0..count {
+      if active(row) != 0 {
+        for (total, value) in totals[0].iter_mut().zip(value(row)) {
+          *total += value;
+        }
+      }
+    }
+    return totals;
+  }
+
   let end = count / 2 * 2;
   let mut even = vec![[0.0; K]; columns];
   let mut odd = vec![[0.0; K]; columns];
@@ -188,28 +206,6 @@ pub(crate) fn matrix_row_prefix_sums<const K: usize>(
       })
     })
     .collect()
-}
-
-/// Products consuming variable-adjoint views have no packet access. Retain
-/// scalar row order for their reductions, distinct from double-valued GLM work.
-/// Values outside each row's active prefix are exact zeros, skipped as in
-/// `matrix_row_prefix_sums`.
-pub(crate) fn matrix_adjoint_prefix_sums<const K: usize>(
-  count: usize,
-  columns: usize,
-  active: impl Fn(usize) -> usize,
-  value: impl Fn(usize) -> [f64; K],
-) -> Vec<[f64; K]> {
-  let mut totals = vec![[0.0; K]; columns];
-  for row in 0..count {
-    let values = value(row);
-    for total in &mut totals[..active(row)] {
-      for index in 0..K {
-        total[index] += values[index];
-      }
-    }
-  }
-  totals
 }
 
 pub(crate) fn sum(count: usize, value: impl Fn(usize) -> f64) -> f64 {
@@ -364,8 +360,15 @@ mod tests {
               0.0
             }
           };
-          let expected_first = matrix_row_sum(count, |row| masked(&first, row));
-          let expected_second = matrix_row_sum(count, |row| masked(&second, row));
+          let reduce = |values: &[f64]| {
+            if columns == 1 {
+              (0..count).map(|row| masked(values, row)).sum()
+            } else {
+              matrix_row_sum(count, |row| masked(values, row))
+            }
+          };
+          let expected_first = reduce(&first);
+          let expected_second = reduce(&second);
           assert_eq!(first_total.to_bits(), expected_first.to_bits());
           assert_eq!(second_total.to_bits(), expected_second.to_bits());
         }
@@ -375,27 +378,18 @@ mod tests {
 
   #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
   #[cfg_attr(not(target_arch = "wasm32"), test)]
-  fn prefix_adjoint_sums_match_masked_scalar_row_order_bitwise() {
-    for count in 0..12 {
-      for seed in 0..8 {
-        let columns = 4;
-        let active = prefixes(count, columns, seed);
-        let series = values(count, seed + 300);
-        let fused =
-          matrix_adjoint_prefix_sums(count, columns, |row| active[row], |row| [series[row]]);
+  fn one_feature_uses_the_glm_or_variable_adjoint_dot_order() {
+    let values = [1e16, 1.0, -1e16, 3.0, 1.0, 1.0];
+    let reduce = |multiplicative| {
+      scaled_matrix_row_sums(
+        values.len(),
+        &[multiplicative],
+        |row| &values[row..=row],
+        |_| [1.0, 1.0],
+      )[0]
+    };
 
-        for (column, [total]) in fused.iter().enumerate() {
-          let mut expected = 0.0;
-          for row in 0..count {
-            expected += if column < active[row] {
-              series[row]
-            } else {
-              0.0
-            };
-          }
-          assert_eq!(total.to_bits(), expected.to_bits());
-        }
-      }
-    }
+    assert_eq!(reduce(false), 6.0);
+    assert_eq!(reduce(true), 5.0);
   }
 }

@@ -7,6 +7,7 @@ use crate::calendar::{DAY_MS, Month};
 
 /// The frequency of future timestamps.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Frequency {
   Hourly,
   #[default]
@@ -30,6 +31,7 @@ pub enum Weekday {
 
 /// Why a future schedule could not be generated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
   EmptyHistory,
   TimestampOverflow,

@@ -58,6 +58,7 @@ impl McmcSettings {
 /// With Serde, non-finite convergence values are strings such as `"NaN"` in JSON.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct McmcDiagnostics {
   /// Divergent transitions among the kept draws.
   pub divergences: usize,
@@ -99,6 +100,7 @@ pub struct MixedMcmcModel {
 
 /// Why a posterior fit failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum McmcError {
   /// Training input or configuration was rejected before sampling.
   Fit(PiecewiseMapError),

@@ -231,7 +231,7 @@ fn rejects_malformed_draws_rows_and_budgets() {
     Err(SimulationError::InvalidModel)
   ));
 
-  let far = [0.0, 1_000.0];
+  let far = [0.0, 1e10];
   let features = [0.0; 4];
   assert!(matches!(
     simulate(
@@ -248,7 +248,7 @@ fn rejects_malformed_draws_rows_and_budgets() {
   ));
 
   assert_eq!(
-    posterior_sample_count(1_000, 2_048, 1, true),
+    posterior_sample_count(MAX_CELLS / 10_000 + 1, 10_000, 1, true),
     Err(SimulationError::ResourceLimit)
   );
   assert_eq!(
@@ -365,4 +365,52 @@ fn a_single_logistic_draw_reproduces_the_map_simulation() {
       .iter()
       .all(|trend| *trend > 2.0 && *trend < 70.0)
   );
+}
+
+#[test]
+fn long_horizon_intervals_match_a_single_map_draw() {
+  let draws = linear_draws(&LINEAR_DRAW);
+  let dates = [0.0, 2_580.0, 10_000.0, 2_570.0];
+  let zeros = [0.0; 4];
+  let opts = options(500);
+  let posterior = simulate_posterior(
+    draws,
+    PosteriorRows {
+      timestamps: &dates,
+      features: &[0.0; 8],
+      offsets: None,
+    },
+    opts,
+    false,
+  )
+  .unwrap();
+  let PosteriorSimulation::Intervals(posterior) = posterior else {
+    panic!("expected intervals");
+  };
+  let trend = PiecewiseTrend {
+    intercept: LINEAR_DRAW[0],
+    slope: LINEAR_DRAW[1],
+    deltas: vec![LINEAR_DRAW[2]],
+    changepoint_timestamps: vec![5.0],
+    time_origin: 0.0,
+    time_scale: 10.0,
+  };
+  let map = crate::map_uncertainty::simulate_intervals(
+    crate::map_uncertainty::SimulationTrend::Linear {
+      trend: &trend,
+      scaling: SCALING,
+    },
+    LINEAR_DRAW[3],
+    crate::map_uncertainty::SimulationRows {
+      timestamps: &dates,
+      additive: &zeros,
+      multiplicative: &zeros,
+      offsets: None,
+      damping: None,
+    },
+    opts,
+  )
+  .unwrap();
+
+  assert_eq!(posterior.values, map.values);
 }

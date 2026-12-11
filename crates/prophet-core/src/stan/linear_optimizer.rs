@@ -364,6 +364,7 @@ impl LinearOptimizationResult {
 
 /// Preserve both expected numerical failures when a fallback also fails.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum LinearOptimizationError {
   Optimizer(StanOptimizerError),
   Fallback {

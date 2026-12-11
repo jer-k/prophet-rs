@@ -8,12 +8,13 @@
 use crate::logistic_map::{LogisticParameters, LogisticPredictionTrend, stable_sigmoid};
 use crate::map_uncertainty::{
   MAX_CELLS, MAX_ROWS, PathProcess, PredictiveIntervals, PredictiveSamples, SampleOffsets,
-  SimulationError, SimulationOptions, draw_sample_paths, future_shift, row_interval, zeroed,
+  SimulationError, SimulationOptions, checked_interval_budget, checked_interval_work,
+  checked_sample_cells, draw_sample_paths, row_interval, zeroed,
 };
 use crate::mixed_map::ComponentMode;
 use crate::mixed_mcmc::MAX_DRAWS;
 use crate::piecewise_linear::PiecewiseTrend;
-use crate::quantile::sorted_quantile;
+use crate::quantile::select_quantile;
 use crate::target_scaling::{LogisticScaling, TargetScaling};
 
 /// Most samples one row may hold: Python's per-draw rounding can pass the request by a draw less
@@ -350,7 +351,7 @@ fn horizon(draws: &PosteriorDraws<'_>, rows: PosteriorRows<'_>) -> Result<f64, S
     }
   }
 
-  let Some((time_origin, time_scale, changepoints)) = draws.time_bounds() else {
+  let Some((time_origin, time_scale, _)) = draws.time_bounds() else {
     return Ok(0.0);
   };
 
@@ -359,10 +360,6 @@ fn horizon(draws: &PosteriorDraws<'_>, rows: PosteriorRows<'_>) -> Result<f64, S
     .iter()
     .map(|timestamp| (timestamp - time_origin) / time_scale - 1.0)
     .fold(0.0, f64::max);
-
-  if horizon > 20.0 || changepoints as f64 * horizon > 256.0 {
-    return Err(SimulationError::ResourceLimit);
-  }
 
   Ok(horizon)
 }
@@ -375,21 +372,19 @@ fn checked_total(
   draws: usize,
   samples_output: bool,
 ) -> Result<usize, SimulationError> {
-  if rows > MAX_ROWS || requested == 0 || requested > crate::map_uncertainty::MAX_SAMPLES {
-    return Err(SimulationError::ResourceLimit);
-  }
+  checked_interval_budget(rows, requested)?;
 
   let total = samples_per_draw(requested, draws)
     .checked_mul(draws)
     .ok_or(SimulationError::ResourceLimit)?;
 
-  if total > MAX_POSTERIOR_SAMPLES
-    || (samples_output
-      && rows
-        .checked_mul(total)
-        .is_none_or(|cells| cells > MAX_CELLS))
-  {
+  if total > MAX_POSTERIOR_SAMPLES {
     return Err(SimulationError::ResourceLimit);
+  }
+
+  checked_interval_work(rows, total)?;
+  if samples_output {
+    checked_sample_cells(rows, total)?;
   }
 
   Ok(total)
@@ -434,12 +429,7 @@ pub fn simulate_posterior(
   let trends = draws.trends(&logistic)?;
 
   if let Some(offsets) = rows.offsets {
-    let cells = offsets
-      .rows
-      .len()
-      .checked_mul(total)
-      .filter(|&cells| cells <= MAX_CELLS)
-      .ok_or(SimulationError::ResourceLimit)?;
+    let cells = checked_sample_cells(offsets.rows.len(), total)?;
 
     if offsets.additive.len() != cells
       || offsets.multiplicative.len() != cells
@@ -550,7 +540,7 @@ pub fn simulate_posterior(
 
     for (sample, noise) in noise.iter_mut().enumerate() {
       let draw = sample / per_draw;
-      let shift = future_shift(time, events.get(sample));
+      let shift = events.shift(sample, time);
       let trend = match draws.trend {
         PosteriorTrend::Linear { scaling, .. } => terms.trend[draw] + scaling.scale * shift,
         PosteriorTrend::Flat { .. } => terms.trend[draw],
@@ -668,9 +658,13 @@ pub fn posterior_component_intervals(
     .filter(|&cells| cells <= MAX_CELLS)
     .ok_or(SimulationError::ResourceLimit)?;
   let mut buffer = zeroed(cells)?;
+  checked_interval_work(timestamps.len(), cells)?;
+  let output = series
+    .checked_mul(2)
+    .ok_or(SimulationError::ResourceLimit)?;
   let mut values = Vec::new();
   values
-    .try_reserve_exact(timestamps.len() * series * 2)
+    .try_reserve_exact(checked_sample_cells(timestamps.len(), output)?)
     .map_err(|_| SimulationError::ResourceLimit)?;
 
   for row in 0..timestamps.len() {
@@ -704,9 +698,8 @@ pub fn posterior_component_intervals(
         return Err(SimulationError::NonFiniteResult { row, sample: 0 });
       }
 
-      series.sort_unstable_by(f64::total_cmp);
-      values.push(sorted_quantile(series, width));
-      values.push(sorted_quantile(series, 1.0 - width));
+      values.push(select_quantile(series, width));
+      values.push(select_quantile(series, 1.0 - width));
     }
   }
 

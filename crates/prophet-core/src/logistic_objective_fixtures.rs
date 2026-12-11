@@ -28,6 +28,26 @@ fn authored_value_view_probe_distinguishes_scalar_and_packet_exponentials() {
   assert_eq!(packet_mean, 4797286177634869.0);
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn multiplicative_beta_adjoint_multiplies_feature_after_trend_and_score() {
+  let objective = StanLogisticObjective::new(
+    &[0.2, 0.1],
+    &[0.2, 0.2],
+    &[0.0, 1.0],
+    &[0.5],
+    &[0.3, 0.0],
+    &[1.0],
+    &[crate::mixed_map::ComponentMode::Multiplicative],
+    0.05,
+  )
+  .unwrap();
+  let evaluated = objective.evaluate(&[1.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+
+  // The first row has trend 0.1 and score -0.1. The second feature value is zero.
+  assert_eq!(evaluated.gradient[4], 0.003_000_000_000_000_000_5);
+}
+
 fn reference() -> serde_json::Value {
   serde_json::from_str(include_str!(
     "../../../integration/fixtures/prophet-1.4.0/stan-logistic-objective.json"

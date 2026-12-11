@@ -30,6 +30,7 @@ pub struct MapObjectiveEvaluation {
 
 /// Expected failures from objective evaluation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum MapObjectiveError {
   /// Matrix, coefficient, or prior dimensions do not align.
   InvalidDimensions,
@@ -465,12 +466,12 @@ impl<'a> StanLinearObjective<'a> {
     }
 
     let feature_start = 2 + self.changepoint_count;
-    // Each row's `[additive, factor]` effects, accumulated column by column.
+    // Stan adds one after the multiplicative matrix product.
     let effects = crate::stan::reductions::row_split_sums(
       self.target.len(),
       &self.multiplicative_columns,
       &parameters[beta_start..beta_start + self.modes.len()],
-      [0.0, 1.0],
+      [0.0, 0.0],
       |row| &self.design[row * self.column_count + feature_start..(row + 1) * self.column_count],
     );
 
@@ -480,7 +481,8 @@ impl<'a> StanLinearObjective<'a> {
       let active = self.active_changepoints[row];
       let trend = (parameters[0] + rate_adjustments[active]) * time
         + (parameters[1] + offset_adjustments[active]);
-      let [additive, factor] = effects[row];
+      let [additive, multiplicative] = effects[row];
+      let factor = 1.0 + multiplicative;
 
       // Match normal_id_glm's evaluation order, not an algebraically equivalent
       // direct RSS/variance expression: scale residual first, then scale its
@@ -576,7 +578,7 @@ impl<'a> StanLinearObjective<'a> {
   }
 
   /// Per-changepoint `(rate, offset)` adjoints. Only a row's active prefix of
-  /// changepoints receives its contribution; see `matrix_row_sums`.
+  /// changepoints receives its contribution; see `matrix_row_prefix_sums`.
   fn changepoint_adjoints(&self, trend_scores: &[f64]) -> Vec<[f64; 2]> {
     crate::stan::reductions::matrix_row_prefix_sums(
       trend_scores.len(),
@@ -1103,6 +1105,27 @@ mod tests {
       "../../../integration/fixtures/prophet-1.4.0/stan-linear-optimizer.json"
     ))
     .unwrap()
+  }
+
+  #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+  #[cfg_attr(not(target_arch = "wasm32"), test)]
+  fn stan_adds_one_after_the_multiplicative_product() {
+    let design = [1.0, 0.0, -1e16, 1e16, 1.0, 1.0, -1e16, 1e16];
+    let objective = StanLinearObjective::new(
+      &design,
+      &[2.0, 2.0],
+      &[],
+      &[1.0, 1.0],
+      &[ComponentMode::Multiplicative; 2],
+      0.05,
+    )
+    .unwrap();
+
+    // The two columns cancel. Adding one beforehand would lose it to rounding.
+    let state = [0.0, 2.0, 0.0, 0.0, 1.0, 1.0];
+    let evaluation = objective.evaluate(&state).unwrap();
+    assert_eq!(evaluation.gradient[1], -(2.0 * 0.2) * 0.2);
+    assert_eq!(&evaluation.gradient[4..], &[-1.0, -1.0]);
   }
 
   #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

@@ -105,7 +105,11 @@ impl SimulationRng {
     let mut left = rate;
     let mut total = 0_usize;
 
+    // Additivity preserves the Poisson law at large rates without underflow in exp.
     while left > 0.0 {
+      *remaining_steps = remaining_steps
+        .checked_sub(1)
+        .ok_or(SamplerError::Exhausted)?;
       let chunk = left.min(16.0);
       let uniform = self.uniform();
       let mut term = (-chunk).exp();

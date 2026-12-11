@@ -224,6 +224,7 @@ impl<F: Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>> Search<'_
   fn zoom(&self, mut lo: Endpoint, mut hi: Endpoint) -> Result<Option<Trial>, StanOptimizerError> {
     let mut iteration = 0;
     loop {
+      let bracket = (lo.alpha.to_bits(), hi.alpha.to_bits());
       iteration += 1;
       if (lo.alpha - hi.alpha).abs() < 1e-16 {
         return Ok(None);
@@ -252,10 +253,12 @@ impl<F: Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>> Search<'_
         if let Some(trial) = self.trial(alpha)? {
           break trial;
         }
-        alpha = 0.5 * (alpha + lo.alpha.min(hi.alpha));
-        if (lo.alpha.min(hi.alpha) - alpha).abs() < 1e-16 {
+        let lower = lo.alpha.min(hi.alpha);
+        let next = 0.5 * (alpha + lower);
+        if next == alpha || (lower - next).abs() < 1e-16 {
           return Ok(None);
         }
+        alpha = next;
       };
       let derivative = dot(&trial.evaluation.gradient, self.p);
       let endpoint = Endpoint {
@@ -263,7 +266,7 @@ impl<F: Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>> Search<'_
         value: trial.evaluation.value,
         derivative,
       };
-      if endpoint.value > self.f + alpha * 1e-4 * self.df || endpoint.value >= lo.value {
+      if endpoint.value > self.f + alpha * (1e-4 * self.df) || endpoint.value >= lo.value {
         hi = endpoint;
       } else {
         if derivative.abs() <= -0.9 * self.df {
@@ -273,6 +276,10 @@ impl<F: Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>> Search<'_
           hi = lo;
         }
         lo = endpoint;
+      }
+
+      if (lo.alpha.to_bits(), hi.alpha.to_bits()) == bracket {
+        return Ok(None);
       }
     }
   }
@@ -307,7 +314,7 @@ impl<F: Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>> Search<'_
       };
       // Pinned source uses the original alpha in this outer Armijo comparison,
       // not the expanded alpha1. Keep that detail; zoom uses its actual alpha.
-      if endpoint.value > self.f + initial_alpha * 1e-4 * self.df
+      if endpoint.value > self.f + initial_alpha * (1e-4 * self.df)
         || (endpoint.value >= previous.value && iterations > 0)
       {
         return self.zoom(previous, endpoint);
@@ -481,6 +488,68 @@ mod tests {
 
   #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
   #[cfg_attr(not(target_arch = "wasm32"), test)]
+  fn zoom_exits_when_adjacent_endpoints_cannot_shrink() {
+    let lo = Endpoint {
+      alpha: 1.0_f64.next_up(),
+      value: 0.0,
+      derivative: -1.0,
+    };
+    let hi = Endpoint {
+      alpha: lo.alpha.next_up(),
+      value: 2.0,
+      derivative: 1.0,
+    };
+
+    for invalid_trial in [false, true] {
+      let calls = std::cell::Cell::new(0);
+      let search = Search {
+        x: &[0.0],
+        p: &[1.0],
+        f: 1.0,
+        df: -1.0,
+        evaluate: &|_: &[f64]| {
+          calls.set(calls.get() + 1);
+          assert!(calls.get() <= 2, "zoom repeated an unshrinkable bracket");
+          if invalid_trial {
+            Err(MapObjectiveError::NonFiniteResult)
+          } else {
+            Ok(LogDensityEvaluation {
+              value: -2.0,
+              gradient: vec![-1.0],
+            })
+          }
+        },
+      };
+
+      assert!(search.zoom(lo, hi).unwrap().is_none());
+    }
+  }
+
+  #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+  #[cfg_attr(not(target_arch = "wasm32"), test)]
+  fn wolfe_scales_the_directional_derivative_before_multiplying_by_the_step() {
+    let alpha = 1.1_f64;
+    let df = -0.1_f64;
+    let bound = alpha * (1e-4 * df);
+    let search = Search {
+      x: &[0.0],
+      p: &[1.0],
+      f: 0.0,
+      df,
+      evaluate: &|point: &[f64]| {
+        assert_eq!(point, &[alpha], "Armijo rejected a trial at the boundary");
+        Ok(LogDensityEvaluation {
+          value: -bound,
+          gradient: vec![0.0],
+        })
+      },
+    };
+
+    assert!(search.wolfe(alpha).unwrap().is_some());
+  }
+
+  #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+  #[cfg_attr(not(target_arch = "wasm32"), test)]
   fn accepted_steps_match_the_frozen_early_trajectory() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
       "../../../../integration/fixtures/prophet-1.4.0/stan-linear-optimizer.json"
@@ -609,8 +678,11 @@ mod tests {
       },
     )
     .unwrap();
-    // Output-first: the full-budget endpoint is reported for investigation, not asserted.
-    // Initialization and the deterministic early trajectory above remain exact regressions.
+    // The full trajectory comes from the amd64 Linux CmdStan executable.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+      assert_eq!(first_divergence, None);
+      assert_eq!(fit.iterations, trajectory.len() - 1);
+    }
     let noise = crate::stan::math::exp(fit.parameters[2 + points.len()]);
     println!(
       "defaults-256 first trajectory difference above {trajectory_tolerance}: {first_divergence:?}; density {} versus {} (threshold {}); normalized noise {noise} versus {} (threshold {}); iterations {}; termination {:?}",

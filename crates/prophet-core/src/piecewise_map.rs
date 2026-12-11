@@ -95,6 +95,7 @@ impl PiecewiseMapPredictionBatch {
 
 /// Expected failures from linear piecewise MAP fitting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PiecewiseMapError {
   /// At least two observations are required.
   InsufficientObservations,
@@ -120,6 +121,7 @@ pub enum PiecewiseMapError {
 
 /// Expected failures from linear piecewise prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PiecewiseMapPredictionError {
   /// Stored trend, noise, coefficient, or layout state is invalid.
   InvalidModel,
