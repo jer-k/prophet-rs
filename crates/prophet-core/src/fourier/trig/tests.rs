@@ -110,7 +110,7 @@ const CASES: &[(u64, u64, u64)] = &[
     0x3ff0_0000_0000_0000,
     0xbdd0_4665_4898_fd41,
   ),
-  // The last inputs that go through portable reduction.
+  // Either side of the former 2^20 cutoff.
   (
     0x4130_0000_0000_0000,
     0x3fd5_26cc_b2fc_8656,
@@ -125,6 +125,46 @@ const CASES: &[(u64, u64, u64)] = &[
     0x412f_ffff_ffff_fffe,
     0x3fd5_26cc_b2c0_1efa,
     0x3fee_33ad_a93a_7614,
+  ),
+  (
+    0x4130_0000_0000_0001,
+    0x3fd5_26cc_b338_edb1,
+    0x3fee_33ad_a925_4f48,
+  ),
+  // Daily harmonic 4 at 2100-01-01 00:33 UTC.
+  (
+    0x4132_3589_651d_73cf,
+    0x3fe1_6dae_d76b_3527,
+    0x3fea_d663_a8b1_99f0,
+  ),
+  // Harmonic 20 of a millisecond period at the end of 2200.
+  (
+    0x430a_0906_87df_dc0d,
+    0xbfaa_7685_cf98_8bc4,
+    0x3fef_f50c_f83b_8262,
+  ),
+  // Close to a large multiple of pi/2.
+  (
+    0x432f_ffff_ffff_85e1,
+    0xbf54_08e5_8192_7922,
+    0xbfef_fffe_6e9b_cac6,
+  ),
+  // The rounded reciprocal initially selects the neighboring quadrant.
+  (
+    0x432f_ffff_ffff_fffd,
+    0x3fe1_7a20_eef8_766a,
+    0x3fea_ce4a_7a9d_8132,
+  ),
+  // The last inputs in the portable range.
+  (
+    0x432f_ffff_ffff_ffff,
+    0x3fef_ffcc_fcea_f107,
+    0xbf7c_91a4_321f_73c8,
+  ),
+  (
+    0x4330_0000_0000_0000,
+    0x3feb_f996_908b_b506,
+    0xbfdf_1300_d681_503f,
   ),
   // Cases near a rounding midpoint from the CORE-MATH sincos test inputs.
   (
@@ -210,6 +250,8 @@ const CASES: &[(u64, u64, u64)] = &[
 fn portable_results_match_high_precision_reference_bits() {
   for &(angle, sine, cosine) in CASES {
     let magnitude = f64::from_bits(angle);
+    assert!(magnitude <= PHASE_LIMIT);
+
     for angle in [magnitude, -magnitude] {
       let (actual_sine, actual_cosine) = sin_cos(angle);
       let sign = angle.to_bits() & (1 << 63);
@@ -223,7 +265,15 @@ fn portable_results_match_high_precision_reference_bits() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn angles_beyond_the_cutoff_use_platform_trigonometry() {
-  for angle in [PHASE_LIMIT.next_up(), -PHASE_LIMIT.next_up(), f64::MAX] {
+  let just_above = f64::from_bits(0x4330_0000_0000_0001);
+  assert_eq!(just_above, PHASE_LIMIT.next_up());
+
+  // Compare against the same high-precision reference while allowing platform rounding.
+  let (sine, cosine) = sin_cos(just_above);
+  assert!(sine.to_bits().abs_diff(0x3fb0_53c3_5068_e10d) <= 1);
+  assert!(cosine.to_bits().abs_diff(0xbfef_ef52_6a39_c993) <= 1);
+
+  for angle in [just_above, -just_above, f64::MAX] {
     assert_eq!(sin_cos(angle), (angle.sin(), angle.cos()));
   }
 }

@@ -142,6 +142,12 @@ use trig::sin_cos as accurate_sin_cos;
 ///
 /// Columns preserve component order, then increasing harmonic order, with sine
 /// before cosine. Timestamp rows remain in caller order.
+///
+/// On x86-64 Linux with glibc, the features use platform trigonometry to match
+/// NumPy. Elsewhere, sine and cosine are correctly rounded for binary64 phases through
+/// ±2^52 radians, which covers timestamps through year 2200 even for a
+/// 1-millisecond seasonal period at order 20. Larger phases use platform
+/// trigonometry.
 pub fn make_fourier_features(
   timestamps: &[f64],
   seasonalities: &[FourierSeasonality],

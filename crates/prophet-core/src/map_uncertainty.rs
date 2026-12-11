@@ -556,6 +556,13 @@ impl PathSampler {
     })
   }
 
+  fn event_capacity(&self, samples: usize) -> usize {
+    let mean = self.expected * samples as f64;
+
+    // Leave room for variation in the sum of the Poisson counts.
+    ((mean + 6.0 * mean.sqrt()).ceil() as usize).min(MAX_NEW_EVENTS)
+  }
+
   pub(crate) fn interval_storage(
     &self,
     samples: usize,
@@ -566,14 +573,13 @@ impl PathSampler {
     let draw_bytes = 2 * size_of::<f64>();
     let event_bytes = size_of::<PathEvent>();
 
-    // Compare storage unique to each route. Event counts are estimates from the
-    // Poisson mean. Both routes own the same output and share model preparation.
-    let all_paths = (self.expected * samples as f64).ceil() as usize * event_bytes
+    // Both routes own the same output and share model preparation.
+    let all_paths = self.event_capacity(samples) * event_bytes
       + samples * (size_of::<SimulationRng>() + draw_bytes)
       + (samples + 1) * size_of::<usize>()
       + all_paths_terms_bytes;
     let one_path = checked_sample_cells(rows, samples).ok().map(|cells| {
-      self.expected.ceil() as usize * event_bytes + rows * one_path_row_bytes + cells * draw_bytes
+      self.event_capacity(1) * event_bytes + rows * one_path_row_bytes + cells * draw_bytes
     });
 
     IntervalStorage {
@@ -602,10 +608,12 @@ impl PathSampler {
       .ok_or(SimulationError::ResourceLimit)?;
     let start = events.len();
 
-    if start + changes > events.capacity() {
-      let capacity = (2 * events.capacity())
-        .min(MAX_NEW_EVENTS)
-        .max(start + changes);
+    let required = start + changes;
+    if required > events.capacity() {
+      // A small amount of slack avoids repeated copies after an unusually large draw.
+      let capacity = (events.capacity() + events.capacity().div_ceil(64))
+        .max(required)
+        .min(MAX_NEW_EVENTS);
       events
         .try_reserve_exact(capacity - start)
         .map_err(|_| SimulationError::ResourceLimit)?;
@@ -656,7 +664,7 @@ pub(crate) fn draw_sample_paths(
   let mut noise = Vec::new();
 
   events
-    .try_reserve_exact((sampler.expected * samples as f64) as usize)
+    .try_reserve_exact(sampler.event_capacity(samples))
     .map_err(|_| SimulationError::ResourceLimit)?;
   offsets
     .try_reserve_exact(samples + 1)
@@ -851,6 +859,10 @@ pub(crate) fn draw_one_path_at_a_time(
   let mut value_draws = zeroed(cells)?;
   let mut events = Vec::new();
   let mut first_failure = None;
+
+  events
+    .try_reserve_exact(sampler.event_capacity(1))
+    .map_err(|_| SimulationError::ResourceLimit)?;
 
   for sample in 0..samples {
     events.clear();
@@ -1420,6 +1432,74 @@ mod tests {
         .map(|value| value.to_bits())
         .eq(expected.iter().map(|value| value.to_bits()))
     );
+  }
+
+  #[test]
+  fn interval_storage_accounts_for_poisson_variation() {
+    let mut trend = linear(vec![0.5; 25]);
+    trend.time_scale = 38.0;
+    trend.changepoint_timestamps = (1..=25).map(f64::from).collect();
+    let model = SimulationTrend::Linear {
+      trend: &trend,
+      scaling: SCALING,
+    };
+    let dates: Vec<_> = (39..=418).map(f64::from).collect();
+    let input = rows(&dates, &[0.0; 380], &[0.0; 380]);
+    let options = SimulationOptions {
+      samples: 10_000,
+      seed: 0,
+      ..OPTIONS
+    };
+    let prepared = prepare(model, 0.2, input, options, checked_interval_budget).unwrap();
+    let storage = prepared.sampler(options).unwrap().interval_storage(
+      options.samples,
+      size_of::<PreparedRow<'_>>(),
+      0,
+    );
+
+    PEAK_EVENT_CAPACITY.set(0);
+    let intervals = simulate_intervals(model, 0.2, input, options).unwrap();
+    assert_eq!(intervals.rows, dates.len());
+    assert!(!storage.prefer_one_path());
+    assert_eq!(PEAK_EVENT_CAPACITY.get(), 2_509_487);
+
+    let shorter = rows(&dates[2..], &[0.0; 378], &[0.0; 378]);
+    let prepared = prepare(model, 0.2, shorter, options, checked_interval_budget).unwrap();
+    let storage = prepared.sampler(options).unwrap().interval_storage(
+      options.samples,
+      size_of::<PreparedRow<'_>>(),
+      0,
+    );
+
+    assert!(storage.prefer_one_path());
+  }
+
+  #[test]
+  fn large_event_draw_does_not_double_the_buffer() {
+    let mut sampler = PathSampler::new(
+      PathProcess {
+        rows: 1,
+        horizon: 10.0,
+        rate: 25.0,
+      },
+      OPTIONS,
+      1,
+    )
+    .unwrap();
+    let mut events = Vec::with_capacity(1_000);
+    events.resize(
+      990,
+      PathEvent {
+        time: 1.0,
+        slope: 0.0,
+        shift: 0.0,
+      },
+    );
+
+    sampler.draw(&mut events, 0, || 0.5).unwrap();
+
+    assert!(events.len() > 1_016);
+    assert_eq!(events.capacity(), events.len());
   }
 
   #[test]

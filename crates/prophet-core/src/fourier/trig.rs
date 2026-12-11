@@ -6,7 +6,8 @@ mod fixed;
 
 const PI_OVER_2_LOW: f64 = 6.123233995736766e-17;
 const PI_OVER_2_TAIL: f64 = -1.4973849048591698e-33;
-const PHASE_LIMIT: f64 = 1_048_576.0;
+const PHASE_LIMIT: f64 = (1_u64 << 52) as f64;
+const REDUCED_LIMIT: f64 = 0.786;
 const TINY: f64 = 1.0 / (1_u64 << 27) as f64;
 
 // Taylor coefficients for sin(r)/r and cos(r), after their leading 1.
@@ -50,20 +51,24 @@ pub(super) fn sin_cos(angle: f64) -> (f64, f64) {
     return (angle.sin(), angle.cos());
   }
 
-  let quadrant = (magnitude * FRAC_2_PI).round() as u32;
-  let n = -f64::from(quadrant);
-  let high = n.mul_add(FRAC_PI_2, magnitude);
-  let low = n * PI_OVER_2_LOW;
-  let tail = n.mul_add(PI_OVER_2_LOW, -low) + n * PI_OVER_2_TAIL;
-  // The leading FMA is exact: cancellation leaves at most 53 bits of the
-  // binary64 multiple of pi/2. Use TwoSum even when near a quadrant boundary.
-  let (sum, error) = split_sum(high, low);
-  let reduced = split_sum(sum, error + tail);
+  // The reciprocal and multiply errors total less than 0.5, so rounding
+  // can pick a neighboring quadrant.
+  let mut quadrant = (magnitude * FRAC_2_PI).round() as u64;
+  let mut reduced = reduce(magnitude, quadrant);
+  if reduced.0.abs() > REDUCED_LIMIT {
+    quadrant = if reduced.0 > 0.0 {
+      quadrant + 1
+    } else {
+      quadrant - 1
+    };
+    reduced = reduce(magnitude, quadrant);
+  }
+
   let (sine, cosine) = fast_series(reduced);
 
   // On |r| <= 0.786, the ordinary tails' propagated rounding and the omitted
   // terms fit within this margin. Allow for reduction error separately near 0.
-  let s = unambiguous(sine, 2e-19 * reduced.0.abs() + 1e-37);
+  let s = unambiguous(sine, 2e-19 * reduced.0.abs() + 1e-32);
   let c = unambiguous(cosine, 2e-19);
   let (sine, cosine) = match (s, c) {
     (Some(sine), Some(cosine)) => (sine, cosine),
@@ -85,6 +90,19 @@ pub(super) fn sin_cos(angle: f64) -> (f64, f64) {
     },
     cosine,
   )
+}
+
+fn reduce(magnitude: f64, quadrant: u64) -> Split {
+  let n = -(quadrant as f64);
+  let high = n.mul_add(FRAC_PI_2, magnitude);
+  let low = n * PI_OVER_2_LOW;
+  let tail = n.mul_add(PI_OVER_2_LOW, -low) + n * PI_OVER_2_TAIL;
+
+  // For accepted remainders, the leading FMA is exact. With a nonzero
+  // quadrant, cancellation leaves at most 53 bits.
+  let (sum, error) = split_sum(high, low);
+
+  split_sum(sum, error + tail)
 }
 
 fn fast_series(reduced: Split) -> (Split, Split) {

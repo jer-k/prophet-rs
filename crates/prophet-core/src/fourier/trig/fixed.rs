@@ -5,7 +5,7 @@ struct Fixed([u64; 4]);
 
 impl Fixed {
   const ONE: Self = Self([0, 0, 0, 1]);
-  // pi/2 rounded down, with 192 fractional bits in little-endian limbs.
+  // Upper limbs of pi/2, with 192 fractional bits in little-endian order.
   const PI_OVER_2: Self = Self([
     0x5204_9c11_14cf_98e8,
     0x898c_c517_01b8_39a2,
@@ -14,7 +14,7 @@ impl Fixed {
   ]);
 
   fn from_phase(x: f64) -> Self {
-    // The caller excludes magnitudes at or below 2^-27 and above 2^20.
+    // The caller excludes magnitudes at or below 2^-27 and above 2^52.
     let bits = x.to_bits();
     let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
     let shift = ((bits >> 52) as usize) - (1023 + 52 - 192);
@@ -53,12 +53,15 @@ impl Fixed {
     Self(limbs)
   }
 
-  fn mul_small(self, rhs: u32) -> Self {
-    let mut carry = 0;
+  fn pi_over_2_multiple(quadrant: u64) -> Self {
+    // Include the next 64 bits so the multiplication keeps all 192
+    // fractional bits even for the largest quadrant.
+    let quadrant = u128::from(quadrant);
+    let mut carry = (0x0417_7d4c_7627_3644 * quadrant) >> 64;
     let mut limbs = [0; 4];
 
     for (i, limb) in limbs.iter_mut().enumerate() {
-      let product = u128::from(self.0[i]) * u128::from(rhs) + carry;
+      let product = u128::from(Self::PI_OVER_2.0[i]) * quadrant + carry;
       *limb = product as u64;
       carry = product >> 64;
     }
@@ -126,9 +129,9 @@ impl Fixed {
   }
 }
 
-pub(super) fn reduced_sin_cos(magnitude: f64, quadrant: u32) -> (f64, f64) {
+pub(super) fn reduced_sin_cos(magnitude: f64, quadrant: u64) -> (f64, f64) {
   let phase = Fixed::from_phase(magnitude);
-  let multiple = Fixed::PI_OVER_2.mul_small(quadrant);
+  let multiple = Fixed::pi_over_2_multiple(quadrant);
   let negative = phase.0.iter().rev().cmp(multiple.0.iter().rev()).is_lt();
   let reduced = if negative {
     multiple.sub(phase)

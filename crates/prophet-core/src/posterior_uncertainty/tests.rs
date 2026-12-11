@@ -538,6 +538,7 @@ fn few_paths_with_many_forecast_rows_keep_all_events() {
     panic!("expected samples");
   };
   let all_paths = PEAK_EVENT_CAPACITY.replace(0);
+  assert_eq!(all_paths, 403_797);
   let expected = reduce_intervals(&samples, opts.interval_width).unwrap();
 
   let PosteriorSimulation::Intervals(actual) =

@@ -32,7 +32,7 @@ fn compare(label: &str, actual: &WarmStart, expected: &WarmStart, tolerance: f64
   let assert_value = |name: &str, actual: f64, expected: f64| {
     assert!(
       (actual - expected).abs() <= tolerance,
-      "{label} {name}: {actual} versus {expected}",
+      "{label} {name}: {actual} versus {expected} (tolerance {tolerance:e})",
     );
   };
   assert_value("k", actual.k, expected.k);
@@ -246,6 +246,10 @@ fn warm_start_matches_python() {
     let name = case["id"].as_str().unwrap();
     let start = fixture_state(&case["warmStart"]);
     let (prefix, prefix_summary) = fit_reference(case, &case["first"], None);
+    if case["growth"] == "logistic" {
+      compare(&format!("{name} tight prefix"), &prefix, &start, 1e-12);
+    }
+
     compare(&format!("{name} prefix"), &prefix, &start, tolerance);
     assert_eq!(
       prefix_summary.initialization,
