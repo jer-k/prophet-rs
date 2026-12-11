@@ -9,15 +9,18 @@ use std::fmt;
 use crate::additional_features::{
   AdditionalFeatureLayoutView, FeatureMatrixView, SeasonalityMaskView, unconditional_masks,
 };
+use crate::fourier::checked_element_count;
 use crate::logistic_map::{LogisticMapModel, fit_logistic_map, predict_logistic_map};
 use crate::map_uncertainty::{
-  SimulationError, SimulationOptions, SimulationRows, SimulationTrend, TrendDamping,
-  simulate_intervals,
+  PredictiveIntervals, SimulationError, SimulationOptions, SimulationRows, SimulationTrend,
+  TrendDamping, simulate_intervals,
 };
 pub use crate::mixed_map::ComponentMode;
 use crate::mixed_map::{
   MixedMapModel, MixedTrendInput, MixedTrendModel, fit_mixed_map, predict_mixed_map,
 };
+pub use crate::mixed_mcmc::McmcDiagnostics;
+use crate::mixed_mcmc::McmcError;
 use crate::pairwise_sum::pairwise_sum;
 use crate::piecewise_map::{
   DEFAULT_CHANGEPOINT_COUNT, DEFAULT_CHANGEPOINT_RANGE, PiecewiseMapError,
@@ -28,8 +31,11 @@ use crate::stan::linear_optimizer::LinearOptimizerOptions;
 pub use crate::target_scaling::ScalingMode;
 use crate::target_scaling::{LogisticFloorPolicy, TargetScalingError, resolve_logistic_scaling};
 
+mod posterior;
 #[cfg(test)]
 mod tests;
+
+use posterior::Posterior;
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -64,6 +70,8 @@ pub struct Seasonality {
   pub fourier_order: usize,
   pub prior_scale: Option<f64>,
   pub mode: Option<ComponentMode>,
+  /// Row condition that enables this seasonality. `None` enables it on every row.
+  pub condition: Option<String>,
 }
 
 /// A holiday or event, with any time on each of its days.
@@ -135,6 +143,7 @@ pub enum Changepoints {
 pub struct Rows<'a> {
   timestamps: &'a [i64],
   regressors: Vec<(&'a str, &'a [f64])>,
+  conditions: Vec<(&'a str, &'a [bool])>,
   capacity: Option<&'a [f64]>,
   floor: Option<&'a [f64]>,
 }
@@ -151,6 +160,13 @@ impl<'a> Rows<'a> {
   #[must_use]
   pub fn regressor(mut self, name: &'a str, values: &'a [f64]) -> Self {
     self.regressors.push((name, values));
+    self
+  }
+
+  /// Supply a named seasonality condition with one boolean per row.
+  #[must_use]
+  pub fn condition(mut self, name: &'a str, values: &'a [bool]) -> Self {
+    self.conditions.push((name, values));
     self
   }
 
@@ -188,16 +204,35 @@ impl<'a> Rows<'a> {
     values: &[f64],
     invalid: impl FnOnce() -> Error,
   ) -> Result<(), Error> {
-    if values.len() != self.timestamps.len() {
-      return Err(Error::LengthMismatch {
-        name: name.to_owned(),
-        expected: self.timestamps.len(),
-        actual: values.len(),
-      });
-    }
+    self.check_length(name, values.len())?;
 
     if values.iter().any(|value| !value.is_finite()) {
       return Err(invalid());
+    }
+
+    Ok(())
+  }
+
+  fn condition_column(&self, name: &str) -> Result<&'a [bool], Error> {
+    let values = self
+      .conditions
+      .iter()
+      .find(|(candidate, _)| *candidate == name)
+      .map(|(_, values)| *values)
+      .ok_or_else(|| Error::MissingCondition(name.to_owned()))?;
+
+    self.check_length(name, values.len())?;
+
+    Ok(values)
+  }
+
+  fn check_length(&self, name: &str, actual: usize) -> Result<(), Error> {
+    if actual != self.timestamps.len() {
+      return Err(Error::LengthMismatch {
+        name: name.to_owned(),
+        expected: self.timestamps.len(),
+        actual,
+      });
     }
 
     Ok(())
@@ -236,6 +271,8 @@ pub enum Error {
   },
   /// The model uses a regressor the rows do not provide.
   MissingRegressor(String),
+  /// The model uses a seasonality condition the rows do not provide.
+  MissingCondition(String),
   /// A regressor has values that are not finite, or too extreme to standardize.
   InvalidRegressor(String),
   MissingCapacity,
@@ -245,6 +282,8 @@ pub enum Error {
   InvalidLogisticColumn(&'static str),
   CapacityNotAboveFloor,
   InvalidTrendHalfLife,
+  SamplingWithTrendHalfLife,
+  Sampling(McmcError),
   /// A holiday's window is inverted, or its days overflow.
   InvalidHoliday(String),
   /// Two components share a name.
@@ -263,6 +302,7 @@ impl fmt::Display for Error {
         actual,
       } => write!(f, "`{name}` has {actual} values for {expected} timestamps"),
       Self::MissingRegressor(name) => write!(f, "rows do not include the regressor `{name}`"),
+      Self::MissingCondition(name) => write!(f, "rows do not include the condition `{name}`"),
       Self::InvalidRegressor(name) => write!(f, "regressor `{name}` has unusable values"),
       Self::MissingCapacity => write!(f, "logistic growth requires a capacity column"),
       Self::MissingFloor => write!(f, "this logistic model requires a floor column"),
@@ -272,6 +312,10 @@ impl fmt::Display for Error {
       Self::InvalidTrendHalfLife => {
         write!(f, "trend half-life must be finite and greater than zero")
       }
+      Self::SamplingWithTrendHalfLife => {
+        write!(f, "posterior sampling does not support a trend half-life")
+      }
+      Self::Sampling(error) => f.write_str(posterior::error_message(*error)),
       Self::InvalidHoliday(name) => write!(f, "holiday `{name}` has an invalid date or window"),
       Self::DuplicateName(name) => write!(f, "more than one component is named `{name}`"),
       Self::Fit(error) => write!(f, "the model could not be fitted: {error:?}"),
@@ -283,6 +327,31 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Full Bayesian fitting settings, like Python Prophet's `mcmc_samples`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sampling {
+  /// At least two. Each chain keeps `samples / 2` draws, rounded down.
+  pub samples: usize,
+  /// Number of chains. [`Sampling::new`] uses four.
+  pub chains: usize,
+  /// Warmup iterations per chain. `None` uses `samples / 2`.
+  pub warmup: Option<usize>,
+  pub seed: u32,
+}
+
+impl Sampling {
+  /// Use four chains and the same number of warmup iterations as kept draws.
+  #[must_use]
+  pub fn new(samples: usize, seed: u32) -> Self {
+    Self {
+      samples,
+      chains: 4,
+      warmup: None,
+      seed,
+    }
+  }
+}
+
 /// Model configuration, starting from Python Prophet's defaults.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prophet {
@@ -290,6 +359,8 @@ pub struct Prophet {
   /// Optional days for the future trend's distance from its last fitted value to halve.
   /// This is an extension to Prophet, disabled by default.
   pub trend_half_life_days: Option<f64>,
+  /// Sample the posterior. `None` uses a MAP fit.
+  pub sampling: Option<Sampling>,
   pub changepoints: Changepoints,
   pub changepoint_prior_scale: f64,
   pub yearly: BuiltIn,
@@ -309,6 +380,7 @@ impl Default for Prophet {
     Self {
       growth: Growth::Linear,
       trend_half_life_days: None,
+      sampling: None,
       changepoints: Changepoints::Automatic {
         count: DEFAULT_CHANGEPOINT_COUNT,
         range: DEFAULT_CHANGEPOINT_RANGE,
@@ -331,6 +403,10 @@ impl Default for Prophet {
 impl Prophet {
   /// Fit the model to one value per row. Rows may be in any order.
   pub fn fit(&self, rows: &Rows<'_>, values: &[f64]) -> Result<FittedProphet, Error> {
+    if self.sampling.is_some() && self.trend_half_life_days.is_some() {
+      return Err(Error::SamplingWithTrendHalfLife);
+    }
+
     if self
       .trend_half_life_days
       .is_some_and(|days| !days.is_finite() || days <= 0.0)
@@ -338,13 +414,7 @@ impl Prophet {
       return Err(Error::InvalidTrendHalfLife);
     }
 
-    if values.len() != rows.timestamps.len() {
-      return Err(Error::LengthMismatch {
-        name: "values".to_owned(),
-        expected: rows.timestamps.len(),
-        actual: values.len(),
-      });
-    }
+    rows.check_length("values", values.len())?;
 
     let mut order: Vec<usize> = (0..values.len()).collect();
     order.sort_by_key(|&row| rows.timestamps[row]);
@@ -363,7 +433,7 @@ impl Prophet {
 
     let seasonalities = self.resolve_seasonalities(&sorted);
     let features = self.resolve_features(&columns)?;
-    let layout = Layout::new(&seasonalities, &features);
+    let layout = Layout::new(&seasonalities, &features)?;
 
     let mut names: Vec<&str> = layout.names.iter().map(String::as_str).collect();
     names.sort_unstable();
@@ -385,43 +455,58 @@ impl Prophet {
       }
     };
     let matrix = features.matrix(&sorted, &columns);
-    let masks = all_rows(sorted.len(), layout.seasonalities.len())?;
+    let masks = layout.masks(rows, Some(&order))?;
+    let sampling = self.sampling.map(|settings| posterior::Fit {
+      settings,
+      timestamps: &timestamps,
+      values: &values,
+      layout: &layout,
+      masks: masks.view(),
+      matrix: matrix.view(),
+      changepoint_prior_scale: self.changepoint_prior_scale,
+      scaling: self.scaling,
+    });
 
-    let model = match self.growth {
+    let (model, posterior) = match self.growth {
       Growth::Logistic => {
         let bounds = rows.logistic_bounds()?;
         let sort_column = |column: &[f64]| order.iter().map(|&row| column[row]).collect::<Vec<_>>();
         let capacity = sort_column(bounds.capacity);
         let floor = bounds.floor.map(sort_column);
 
-        let model = fit_logistic_map(
-          &timestamps,
-          &values,
-          &capacity,
-          floor.as_deref(),
-          &changepoints,
-          &layout.seasonalities,
-          masks.view(),
-          matrix.view(),
-          layout.view(),
-          &layout.modes,
-          self.changepoint_prior_scale,
-          LinearOptimizerOptions::default(),
-          self.scaling,
-        )
-        .map_err(|error| {
+        let result = if let Some(sampling) = sampling {
+          sampling.logistic(&capacity, floor.as_deref(), &changepoints)
+        } else {
+          fit_logistic_map(
+            &timestamps,
+            &values,
+            &capacity,
+            floor.as_deref(),
+            &changepoints,
+            &layout.seasonalities,
+            masks.view(),
+            matrix.view(),
+            layout.view(),
+            &layout.modes,
+            self.changepoint_prior_scale,
+            LinearOptimizerOptions::default(),
+            self.scaling,
+          )
+          .map(|model| (Model::Logistic(model), None))
+          .map_err(Error::Fit)
+        };
+
+        result.map_err(|error| {
           // The kernel also uses InvalidConfiguration for unrelated fit settings.
-          if error == PiecewiseMapError::InvalidConfiguration
+          if error == Error::Fit(PiecewiseMapError::InvalidConfiguration)
             && resolve_logistic_scaling(&values, &capacity, floor.as_deref(), self.scaling)
               == Err(TargetScalingError::InvalidScaling)
           {
             Error::CapacityNotAboveFloor
           } else {
-            Error::Fit(error)
+            error
           }
-        })?;
-
-        Model::Logistic(model)
+        })?
       }
       Growth::Linear | Growth::Flat => {
         let trend = if self.growth == Growth::Linear {
@@ -434,27 +519,32 @@ impl Prophet {
           }
         };
 
-        let model = fit_mixed_map(
-          &timestamps,
-          &values,
-          trend,
-          &layout.seasonalities,
-          masks.view(),
-          matrix.view(),
-          layout.view(),
-          &layout.modes,
-          self.changepoint_prior_scale,
-          LinearOptimizerOptions::default(),
-          self.scaling,
-        )
-        .map_err(Error::Fit)?;
+        if let Some(sampling) = sampling {
+          sampling.mixed(trend)?
+        } else {
+          let model = fit_mixed_map(
+            &timestamps,
+            &values,
+            trend,
+            &layout.seasonalities,
+            masks.view(),
+            matrix.view(),
+            layout.view(),
+            &layout.modes,
+            self.changepoint_prior_scale,
+            LinearOptimizerOptions::default(),
+            self.scaling,
+          )
+          .map_err(Error::Fit)?;
 
-        Model::Mixed(model)
+          (Model::Mixed(model), None)
+        }
       }
     };
 
     let mut fitted = FittedProphet {
       model,
+      posterior,
       features,
       layout,
       damping: None,
@@ -465,6 +555,11 @@ impl Prophet {
         timestamps: &rows.timestamps[last..=last],
         regressors: rows
           .regressors
+          .iter()
+          .filter_map(|&(name, values)| Some((name, values.get(last..=last)?)))
+          .collect(),
+        conditions: rows
+          .conditions
           .iter()
           .filter_map(|&(name, values)| Some((name, values.get(last..=last)?)))
           .collect(),
@@ -486,12 +581,12 @@ impl Prophet {
   /// Custom seasonalities in order, then the enabled yearly, weekly and daily ones.
   fn resolve_seasonalities(&self, sorted: &[i64]) -> Vec<ResolvedSeasonality> {
     let span = match sorted {
-      [first, .., last] => last - first,
+      [first, .., last] => last.abs_diff(*first),
       _ => 0,
     };
     let gap = sorted
       .windows(2)
-      .map(|pair| pair[1] - pair[0])
+      .map(|pair| pair[1].abs_diff(pair[0]))
       .filter(|gap| *gap > 0)
       .min();
 
@@ -504,10 +599,10 @@ impl Prophet {
     ] {
       let custom = self.seasonalities.iter().any(|entry| entry.name == name);
       let frequent =
-        maximum_gap_days.is_none_or(|maximum: i64| gap.is_some_and(|gap| gap < maximum * DAY_MS));
+        maximum_gap_days.is_none_or(|maximum| gap.is_some_and(|gap| gap < maximum * DAY_MS as u64));
       let fourier_order = match setting {
         BuiltIn::Off => continue,
-        BuiltIn::Auto if custom || span < minimum_days * DAY_MS || !frequent => continue,
+        BuiltIn::Auto if custom || span < minimum_days * DAY_MS as u64 || !frequent => continue,
         BuiltIn::Auto | BuiltIn::On => default_order,
         BuiltIn::Order(0) => continue,
         BuiltIn::Order(order) => order,
@@ -519,6 +614,7 @@ impl Prophet {
         fourier_order,
         prior_scale: None,
         mode: None,
+        condition: None,
       });
     }
 
@@ -526,6 +622,7 @@ impl Prophet {
       .into_iter()
       .map(|seasonality| ResolvedSeasonality {
         name: seasonality.name,
+        condition: seasonality.condition,
         spec: SeasonalitySpec {
           period_days: seasonality.period_days,
           fourier_order: seasonality.fourier_order,
@@ -625,6 +722,7 @@ fn standardization(regressor: &Regressor, values: &[f64]) -> Result<(f64, f64), 
 /// A seasonality with every default filled in.
 struct ResolvedSeasonality {
   name: String,
+  condition: Option<String>,
   spec: SeasonalitySpec,
   mode: ComponentMode,
 }
@@ -716,48 +814,46 @@ impl Masks {
   }
 }
 
-/// Masks that apply every seasonality to every row.
-fn all_rows(row_count: usize, component_count: usize) -> Result<Masks, Error> {
-  let values = unconditional_masks(row_count, component_count)
-    .map_err(|_| Error::Fit(PiecewiseMapError::SizeOverflow))?;
-
-  Ok(Masks {
-    row_count,
-    component_count,
-    values,
-  })
-}
-
 /// Column order shared by fitting and prediction.
 #[derive(Clone, Debug, PartialEq)]
 struct Layout {
   /// Component names: seasonalities, holidays, then regressors.
   names: Vec<String>,
   seasonalities: Vec<SeasonalitySpec>,
+  conditions: Vec<Option<String>>,
   /// One mode per Fourier, holiday and regressor column.
   modes: Vec<ComponentMode>,
   prior_scales: Vec<f64>,
+  /// Offsets relative to the first additional column.
   offsets: Vec<usize>,
+  /// Column counts for all named components, including seasonalities.
   counts: Vec<usize>,
 }
 
 impl Layout {
-  fn new(seasonalities: &[ResolvedSeasonality], features: &Features) -> Self {
+  fn new(seasonalities: &[ResolvedSeasonality], features: &Features) -> Result<Self, Error> {
     let mut layout = Self {
       names: vec![],
       seasonalities: vec![],
+      conditions: vec![],
       modes: vec![],
       prior_scales: vec![],
       offsets: vec![],
       counts: vec![],
     };
 
+    let too_large = |_| Error::Fit(PiecewiseMapError::SizeOverflow);
+
     for seasonality in seasonalities {
-      let column_count = seasonality.spec.fourier_order * 2;
+      let column_count =
+        checked_element_count(seasonality.spec.fourier_order, 2).map_err(too_large)?;
+      let total = checked_element_count(layout.modes.len() + column_count, 1).map_err(too_large)?;
 
       layout.names.push(seasonality.name.clone());
       layout.seasonalities.push(seasonality.spec);
-      layout.modes.extend(vec![seasonality.mode; column_count]);
+      layout.conditions.push(seasonality.condition.clone());
+      layout.counts.push(column_count);
+      layout.modes.resize(total, seasonality.mode);
     }
 
     let mut previous = None;
@@ -778,7 +874,7 @@ impl Layout {
       layout.push(&regressor.name, regressor.prior_scale, regressor.mode);
     }
 
-    layout
+    Ok(layout)
   }
 
   fn push(&mut self, name: &str, prior_scale: f64, mode: ComponentMode) {
@@ -793,8 +889,40 @@ impl Layout {
     AdditionalFeatureLayoutView {
       prior_scales: &self.prior_scales,
       component_offsets: &self.offsets,
-      component_counts: &self.counts,
+      component_counts: &self.counts[self.seasonalities.len()..],
     }
+  }
+
+  /// Build a binary column for each seasonality in fit or prediction order.
+  fn masks(&self, rows: &Rows<'_>, order: Option<&[usize]>) -> Result<Masks, Error> {
+    let row_count = rows.timestamps.len();
+    let component_count = self.seasonalities.len();
+    let mut values = unconditional_masks(row_count, component_count)
+      .map_err(|_| Error::Fit(PiecewiseMapError::SizeOverflow))?;
+
+    for (component, name) in self.conditions.iter().enumerate() {
+      let Some(name) = name else {
+        continue;
+      };
+      let column = rows.condition_column(name)?;
+      let mask = values.iter_mut().skip(component).step_by(component_count);
+
+      if let Some(order) = order {
+        for (cell, &row) in mask.zip(order) {
+          *cell = u8::from(column[row]);
+        }
+      } else {
+        for (cell, &active) in mask.zip(column) {
+          *cell = u8::from(active);
+        }
+      }
+    }
+
+    Ok(Masks {
+      row_count,
+      component_count,
+      values,
+    })
   }
 }
 
@@ -809,6 +937,7 @@ fn as_numbers(timestamps: &[i64]) -> Vec<f64> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FittedProphet {
   model: Model,
+  posterior: Option<Posterior>,
   features: Features,
   layout: Layout,
   damping: Option<Damping>,
@@ -893,24 +1022,64 @@ pub struct Intervals {
   pub yhat_upper: Vec<f64>,
   pub trend_lower: Vec<f64>,
   pub trend_upper: Vec<f64>,
+  /// Posterior bounds for each seasonality, holiday and regressor. Empty for a MAP fit.
+  pub components: Vec<ComponentInterval>,
+}
+
+/// Lower and upper bounds for a named component, in row order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentInterval {
+  pub name: String,
+  pub lower: Vec<f64>,
+  pub upper: Vec<f64>,
+}
+
+impl Intervals {
+  fn from_simulated(simulated: PredictiveIntervals, components: Vec<ComponentInterval>) -> Self {
+    let bound = |index: usize| -> Vec<f64> {
+      simulated
+        .values
+        .iter()
+        .skip(index)
+        .step_by(4)
+        .copied()
+        .collect()
+    };
+
+    Self {
+      trend_lower: bound(0),
+      trend_upper: bound(1),
+      yhat_lower: bound(2),
+      yhat_upper: bound(3),
+      components,
+    }
+  }
 }
 
 impl FittedProphet {
+  /// Sampler health, when the fit ran the sampler.
+  #[must_use]
+  pub fn diagnostics(&self) -> Option<&McmcDiagnostics> {
+    self.posterior.as_ref()?.diagnostics.as_ref()
+  }
+
   /// Forecast each row.
   pub fn predict(&self, rows: &Rows<'_>) -> Result<Forecast, Error> {
+    let (matrix, masks) = self.prediction_features(rows)?;
+
     Ok(
       self
-        .predict_rows(rows, &as_numbers(rows.timestamps))?
+        .predict_rows(
+          rows,
+          &as_numbers(rows.timestamps),
+          matrix.view(),
+          masks.view(),
+        )?
         .forecast,
     )
   }
 
-  fn predict_rows<'a>(
-    &'a self,
-    rows: &Rows<'a>,
-    timestamps: &[f64],
-  ) -> Result<Prediction<'a>, Error> {
-    let row_count = rows.timestamps.len();
+  fn prediction_features(&self, rows: &Rows<'_>) -> Result<(Matrix, Masks), Error> {
     let columns = self
       .features
       .regressors
@@ -918,8 +1087,18 @@ impl FittedProphet {
       .map(|regressor| rows.column(&regressor.name))
       .collect::<Result<Vec<_>, _>>()?;
     let matrix = self.features.matrix(rows.timestamps, &columns);
-    let masks = all_rows(row_count, self.layout.seasonalities.len())?;
+    let masks = self.layout.masks(rows, None)?;
 
+    Ok((matrix, masks))
+  }
+
+  fn predict_rows<'a>(
+    &'a self,
+    rows: &Rows<'a>,
+    timestamps: &[f64],
+    matrix: FeatureMatrixView<'_>,
+    masks: SeasonalityMaskView<'_>,
+  ) -> Result<Prediction<'a>, Error> {
     let (mut forecast, trend, noise_scale) = match &self.model {
       Model::Mixed(model) => {
         let scaling = model.target_scaling;
@@ -930,8 +1109,8 @@ impl FittedProphet {
           model.noise_scale,
           &self.layout.seasonalities,
           &model.coefficients,
-          masks.view(),
-          matrix.view(),
+          masks,
+          matrix,
           self.layout.view(),
           &model.additional_coefficients,
           &self.layout.modes,
@@ -982,8 +1161,8 @@ impl FittedProphet {
           model.noise_scale,
           &self.layout.seasonalities,
           &model.coefficients,
-          masks.view(),
-          matrix.view(),
+          masks,
+          matrix,
           self.layout.view(),
           &model.additional_coefficients,
           &self.layout.modes,
@@ -1072,19 +1251,43 @@ impl FittedProphet {
     }
   }
 
-  /// Forecast each row with simulated uncertainty. Memory grows with the rows, not the samples.
+  /// Forecast each row with simulated uncertainty.
   pub fn predict_with_intervals(
     &self,
     rows: &Rows<'_>,
     options: IntervalOptions,
   ) -> Result<(Forecast, Intervals), Error> {
     let timestamps = as_numbers(rows.timestamps);
+    let options = SimulationOptions {
+      seed: options.seed,
+      samples: options.samples,
+      interval_width: options.width,
+    };
+
     let Prediction {
       forecast,
       trend,
       noise_scale,
       decay,
-    } = self.predict_rows(rows, &timestamps)?;
+    } = {
+      let (matrix, masks) = self.prediction_features(rows)?;
+      let prediction = self.predict_rows(rows, &timestamps, matrix.view(), masks.view())?;
+
+      if let Some(posterior) = &self.posterior {
+        let intervals = posterior.intervals(
+          &timestamps,
+          prediction.trend,
+          &self.layout,
+          matrix.view(),
+          masks.view(),
+          options,
+        )?;
+
+        return Ok((prediction.forecast, intervals));
+      }
+
+      prediction
+    };
     let damping = match (self.damping, decay.as_deref()) {
       (Some(damping), Some(decay)) => Some(TrendDamping {
         level: damping.level,
@@ -1103,30 +1306,10 @@ impl FittedProphet {
         offsets: None,
         damping,
       },
-      SimulationOptions {
-        seed: options.seed,
-        samples: options.samples,
-        interval_width: options.width,
-      },
+      options,
     )
     .map_err(Error::Intervals)?;
 
-    let bound = |index: usize| -> Vec<f64> {
-      simulated
-        .values
-        .iter()
-        .skip(index)
-        .step_by(4)
-        .copied()
-        .collect()
-    };
-    let intervals = Intervals {
-      trend_lower: bound(0),
-      trend_upper: bound(1),
-      yhat_lower: bound(2),
-      yhat_upper: bound(3),
-    };
-
-    Ok((forecast, intervals))
+    Ok((forecast, Intervals::from_simulated(simulated, vec![])))
   }
 }

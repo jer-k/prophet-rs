@@ -181,6 +181,7 @@ fn resolves_built_in_seasonalities_like_python() {
         fourier_order: entry["fourierOrder"].as_u64().unwrap() as usize,
         prior_scale: entry["priorScale"].as_f64(),
         mode: None,
+        condition: None,
       })
       .collect();
     let custom_count = custom.len();
@@ -361,6 +362,8 @@ fn simulates_repeatable_intervals_around_the_forecast() {
 
   let (forecast, intervals) = model.predict_with_intervals(&rows, options).unwrap();
 
+  assert!(model.diagnostics().is_none());
+  assert!(intervals.components.is_empty());
   assert_eq!(forecast, model.predict(&rows).unwrap());
   assert_eq!(
     intervals,
@@ -681,5 +684,710 @@ fn damps_linear_growth_and_keeps_flat_growth_constant() {
     for (row, factor) in [(2, 0.5), (3, 0.25)] {
       assert!((damped.trend[row] - (level + factor * (undamped.trend[row] - level))).abs() < 1e-12);
     }
+  }
+}
+
+fn fixture_seasonalities(case: &Value) -> Vec<Seasonality> {
+  case["seasonalities"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|entry| Seasonality {
+      name: entry["name"].as_str().unwrap().to_owned(),
+      period_days: entry["periodDays"].as_f64().unwrap(),
+      fourier_order: entry["fourierOrder"].as_u64().unwrap() as usize,
+      prior_scale: entry["priorScale"].as_f64(),
+      mode: None,
+      condition: entry["conditionName"].as_str().map(str::to_owned),
+    })
+    .collect()
+}
+
+fn fixture_conditions(
+  seasonalities: &[Seasonality],
+  rows: &[Value],
+) -> BTreeMap<String, Vec<bool>> {
+  let names: BTreeSet<_> = seasonalities
+    .iter()
+    .filter_map(|seasonality| seasonality.condition.as_deref())
+    .collect();
+
+  names
+    .into_iter()
+    .map(|name| {
+      let column = rows
+        .iter()
+        .map(|row| row[name].as_bool().unwrap())
+        .collect();
+
+      (name.to_owned(), column)
+    })
+    .collect()
+}
+
+fn with_conditions<'a>(rows: Rows<'a>, conditions: &'a BTreeMap<String, Vec<bool>>) -> Rows<'a> {
+  conditions
+    .iter()
+    .fold(rows, |rows, (name, values)| rows.condition(name, values))
+}
+
+#[test]
+fn conditional_predictions_match_fixed_coefficient_fixtures() {
+  let fixture: Value = serde_json::from_str(include_str!(
+    "../../../../integration/fixtures/prophet-1.4.0/conditional-seasonality.json"
+  ))
+  .unwrap();
+
+  for case in fixture["cases"].as_array().unwrap() {
+    let seasonalities = fixture_seasonalities(case);
+    let timestamps = epochs(&case["timestamps"]);
+    let conditions = fixture_conditions(&seasonalities, case["conditionRows"].as_array().unwrap());
+    let rows = with_conditions(Rows::new(&timestamps), &conditions);
+    let mut model = Prophet {
+      growth: Growth::Flat,
+      yearly: BuiltIn::Off,
+      weekly: BuiltIn::Off,
+      daily: BuiltIn::Off,
+      seasonalities,
+      ..Prophet::default()
+    }
+    .fit(&rows, &vec![1.0; timestamps.len()])
+    .unwrap();
+
+    let coefficients = numbers(&case["coefficients"]);
+    // The fixture specifies known coefficients, which the public API cannot load.
+    let Model::Mixed(point) = &mut model.model else {
+      panic!("expected a flat model");
+    };
+    point.coefficients = coefficients;
+    let forecast = model.predict(&rows).unwrap();
+    let absolute = case["tolerance"]["absolute"].as_f64().unwrap();
+    let relative = case["tolerance"]["relative"].as_f64().unwrap();
+    let expected = numbers(&case["expected"]["componentsRowMajor"]);
+    let width = forecast.components.len();
+
+    assert_eq!(expected.len(), timestamps.len() * width);
+    for (row, expected_row) in expected.chunks_exact(width).enumerate() {
+      for (part, &expected) in forecast.components.iter().zip(expected_row) {
+        let actual = part.values[row];
+        assert!(
+          (actual - expected).abs() <= absolute + relative * expected.abs(),
+          "{} {} row {row}: {actual} vs {expected}",
+          case["id"],
+          part.name,
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn fits_and_predicts_conditional_seasonalities_like_python() {
+  let fixture: Value = serde_json::from_str(include_str!(
+    "../../../../integration/fixtures/prophet-1.4.0/conditional-map-fit.json"
+  ))
+  .unwrap();
+
+  for case in fixture["cases"].as_array().unwrap() {
+    let seasonalities = fixture_seasonalities(case);
+    let observations = case["observations"].as_array().unwrap();
+    let predictions = case["predictionRows"].as_array().unwrap();
+    let column = |rows: &[Value], field: &str| -> Vec<Value> {
+      rows.iter().map(|row| row[field].clone()).collect()
+    };
+    let train_dates: Vec<_> = observations
+      .iter()
+      .map(|row| epoch(&row["timestamp"]))
+      .collect();
+    let future_dates: Vec<_> = predictions
+      .iter()
+      .map(|row| epoch(&row["timestamp"]))
+      .collect();
+    let values: Vec<_> = observations
+      .iter()
+      .map(|row| row["value"].as_f64().unwrap())
+      .collect();
+    let train_conditions = fixture_conditions(&seasonalities, &column(observations, "conditions"));
+    let future_conditions = fixture_conditions(&seasonalities, &column(predictions, "conditions"));
+    let mut train = with_conditions(Rows::new(&train_dates), &train_conditions);
+    let mut future = with_conditions(Rows::new(&future_dates), &future_conditions);
+
+    let regressors: Vec<_> = case["regressors"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|entry| {
+        assert_eq!(entry["standardization"], "never");
+
+        Regressor {
+          prior_scale: entry["priorScale"].as_f64(),
+          standardize: Standardize::Never,
+          ..Regressor::new(entry["name"].as_str().unwrap())
+        }
+      })
+      .collect();
+    let regressor_columns = |rows: &[Value]| -> Vec<Vec<f64>> {
+      regressors
+        .iter()
+        .map(|regressor| {
+          rows
+            .iter()
+            .map(|row| row["regressors"][&regressor.name].as_f64().unwrap())
+            .collect()
+        })
+        .collect()
+    };
+    let train_columns = regressor_columns(observations);
+    let future_columns = regressor_columns(predictions);
+
+    for ((regressor, train_column), future_column) in
+      regressors.iter().zip(&train_columns).zip(&future_columns)
+    {
+      train = train.regressor(&regressor.name, train_column);
+      future = future.regressor(&regressor.name, future_column);
+    }
+
+    let holidays = case["events"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|entry| {
+        let date = entry["date"].as_str().unwrap();
+        let midnight = epoch(&Value::String(format!("{date}T00:00:00.000Z")));
+
+        Holiday {
+          prior_scale: entry["priorScale"].as_f64(),
+          ..Holiday::new(entry["name"].as_str().unwrap(), [midnight])
+        }
+      })
+      .collect();
+    let settings = &case["settings"];
+    let fitted = Prophet {
+      changepoints: Changepoints::At(epochs(&settings["changepointTimestamps"])),
+      changepoint_prior_scale: settings["changepointPriorScale"].as_f64().unwrap(),
+      yearly: BuiltIn::Off,
+      weekly: BuiltIn::Off,
+      daily: BuiltIn::Off,
+      seasonalities,
+      holidays,
+      regressors: regressors.clone(),
+      ..Prophet::default()
+    }
+    .fit(&train, &values)
+    .unwrap();
+
+    let forecast = fitted.predict(&future).unwrap();
+    let expected = &case["expected"];
+    let tolerance = &case["tolerance"];
+    let check = |actual: &[f64], expected: &[f64], tolerance: f64, name: &str| {
+      assert_eq!(actual.len(), expected.len(), "{} {name}", case["id"]);
+
+      for (row, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+          (actual - expected).abs() <= tolerance,
+          "{} {name} row {row}: {actual} vs {expected}",
+          case["id"],
+        );
+      }
+    };
+
+    for (actual, name) in [(&forecast.yhat, "value"), (&forecast.trend, "trend")] {
+      check(
+        actual,
+        &numbers(&expected[name]),
+        tolerance["forecastAbsolute"].as_f64().unwrap(),
+        name,
+      );
+    }
+
+    let component_tolerance = tolerance["componentAbsolute"].as_f64().unwrap();
+    check(
+      &forecast.additive,
+      &numbers(&expected["additive"]),
+      component_tolerance,
+      "additive",
+    );
+    let component_names = expected["componentNames"].as_array().unwrap();
+    let components = numbers(&expected["componentsRowMajor"]);
+    let width = component_names.len();
+
+    assert_eq!(forecast.components.len(), width);
+    for (index, (component, expected_name)) in
+      forecast.components.iter().zip(component_names).enumerate()
+    {
+      assert_eq!(component.name, expected_name.as_str().unwrap());
+      let expected: Vec<_> = components
+        .iter()
+        .skip(index)
+        .step_by(width)
+        .copied()
+        .collect();
+      check(
+        &component.values,
+        &expected,
+        component_tolerance,
+        &component.name,
+      );
+    }
+  }
+}
+
+#[test]
+fn validates_only_used_conditions_and_preserves_them_when_sorting_or_damping() {
+  let timestamps = days(0..24);
+  let mut values = sales(24);
+  let mut active: Vec<_> = (0..24).map(|day| day % 3 != 1).collect();
+  let rows = Rows::new(&timestamps);
+  let conditioned = rows.clone().condition("open", &active);
+  let with_extra = conditioned.clone().condition("unused", &[]);
+  let prophet = Prophet {
+    trend_half_life_days: Some(8.0),
+    weekly: BuiltIn::Off,
+    seasonalities: vec![Seasonality {
+      name: "weekly-open".to_owned(),
+      period_days: 7.0,
+      fourier_order: 1,
+      prior_scale: None,
+      mode: None,
+      condition: Some("open".to_owned()),
+    }],
+    ..Prophet::default()
+  };
+  let model = prophet.fit(&conditioned, &values).unwrap();
+  assert_eq!(model, prophet.fit(&with_extra, &values).unwrap());
+  let forecast = model.predict(&conditioned).unwrap();
+  assert_eq!(forecast, model.predict(&with_extra).unwrap());
+
+  for (&active, &value) in active.iter().zip(component(&forecast, "weekly-open")) {
+    if !active {
+      assert_eq!(value, 0.0);
+    }
+  }
+  assert!(
+    component(&forecast, "weekly-open")
+      .iter()
+      .any(|&value| value != 0.0)
+  );
+
+  for (rows, expected) in [
+    (rows.clone(), Error::MissingCondition("open".to_owned())),
+    (
+      rows.condition("open", &[true]),
+      Error::LengthMismatch {
+        name: "open".to_owned(),
+        expected: 24,
+        actual: 1,
+      },
+    ),
+  ] {
+    assert_eq!(prophet.fit(&rows, &values).unwrap_err(), expected);
+    assert_eq!(model.predict(&rows).unwrap_err(), expected);
+  }
+
+  let backwards: Vec<_> = timestamps.iter().rev().copied().collect();
+  values.reverse();
+  active.reverse();
+  let reversed = Rows::new(&backwards).condition("open", &active);
+  assert_eq!(model, prophet.fit(&reversed, &values).unwrap());
+
+  let mut reversed_forecast = model.predict(&reversed).unwrap().yhat;
+  reversed_forecast.reverse();
+  assert_eq!(forecast.yhat, reversed_forecast);
+}
+
+#[test]
+fn posterior_forecasts_and_component_ranges_repeat_for_all_growth_modes() {
+  let timestamps = days(0..36);
+  let capacity = [120.0; 36];
+  let floor = [10.0; 36];
+  let open: Vec<_> = (0..36).map(|day| day % 3 != 1).collect();
+  let promotion: Vec<_> = (0..36).map(|day| f64::from(day % 5 == 0)).collect();
+  let train = Rows::new(&timestamps)
+    .capacity(&capacity)
+    .floor(&floor)
+    .condition("open", &open)
+    .regressor("promotion", &promotion);
+  let future = [38 * DAY_MS, 36 * DAY_MS, 37 * DAY_MS];
+  let future_open = [true, false, true];
+  let rows = Rows::new(&future)
+    .capacity(&[121.0, 119.0, 122.0])
+    .floor(&[11.0, 9.0, 10.0])
+    .condition("open", &future_open)
+    .regressor("promotion", &[0.0, 1.0, 0.0]);
+  let options = IntervalOptions {
+    samples: 127,
+    width: 0.95,
+    seed: 5,
+  };
+
+  for growth in [Growth::Linear, Growth::Flat, Growth::Logistic] {
+    let prophet = Prophet {
+      growth,
+      scaling: ScalingMode::MinMax,
+      changepoints: Changepoints::At(vec![timestamps[18]]),
+      yearly: BuiltIn::Off,
+      weekly: BuiltIn::Off,
+      daily: BuiltIn::Off,
+      seasonalities: vec![Seasonality {
+        name: "weekly-open".to_owned(),
+        period_days: 7.0,
+        fourier_order: 1,
+        prior_scale: Some(2.0),
+        mode: None,
+        condition: Some("open".to_owned()),
+      }],
+      holidays: vec![Holiday {
+        upper_window: 1,
+        ..Holiday::new("launch", [timestamps[12], timestamps[27], future[1]])
+      }],
+      regressors: vec![Regressor {
+        mode: Some(ComponentMode::Multiplicative),
+        ..Regressor::new("promotion")
+      }],
+      sampling: Some(Sampling {
+        chains: 2,
+        warmup: Some(35),
+        ..Sampling::new(33, 3)
+      }),
+      ..Prophet::default()
+    };
+    let values: Vec<_> = (0..36)
+      .map(|day| {
+        let time = day as f64 / 35.0;
+        let baseline = match growth {
+          Growth::Linear => 30.0 + 55.0 * time,
+          Growth::Flat => 55.0,
+          Growth::Logistic => 10.0 + 110.0 / (1.0 + (-7.0 * (time - 0.4)).exp()),
+        };
+        let weekly = (std::f64::consts::TAU * day as f64 / 7.0).sin();
+        let noise = ((day * 37 % 11) as f64 - 5.0) * 0.5;
+
+        baseline * (1.0 + 0.03 * promotion[day]) + weekly * f64::from(open[day]) + noise
+      })
+      .collect();
+    let fitted = prophet.fit(&train, &values).unwrap();
+    let repeated = prophet.fit(&train, &values).unwrap();
+    let diagnostics = fitted.diagnostics().unwrap();
+    let repeated_diagnostics = repeated.diagnostics().unwrap();
+    let (forecast, intervals) = fitted.predict_with_intervals(&rows, options).unwrap();
+
+    assert_eq!(diagnostics.step_sizes.len(), 2);
+    assert_eq!(diagnostics.step_sizes, repeated_diagnostics.step_sizes);
+    assert_eq!(
+      diagnostics.mean_accept_stat,
+      repeated_diagnostics.mean_accept_stat
+    );
+    assert_eq!(forecast, fitted.predict(&rows).unwrap());
+    assert_eq!(
+      (forecast.clone(), intervals.clone()),
+      repeated.predict_with_intervals(&rows, options).unwrap(),
+      "{growth:?}",
+    );
+    assert_eq!(intervals.components.len(), 3);
+
+    for (component, point) in intervals.components.iter().zip(&forecast.components) {
+      assert_eq!(component.name, point.name);
+      assert_eq!(component.lower.len(), future.len());
+      assert_eq!(component.upper.len(), future.len());
+    }
+
+    for (row, &open) in future_open.iter().enumerate() {
+      let point = forecast.yhat[row];
+      let lower = intervals.yhat_lower[row];
+      let upper = intervals.yhat_upper[row];
+      assert!(
+        lower < point && point < upper,
+        "{growth:?} row {row}: [{lower}, {upper}] vs {point}"
+      );
+      assert!(intervals.trend_lower[row] <= intervals.trend_upper[row]);
+
+      for component in &intervals.components {
+        assert!(
+          component.lower[row] <= component.upper[row],
+          "{growth:?} {}",
+          component.name
+        );
+      }
+
+      if !open {
+        assert_eq!(intervals.components[0].lower[row], 0.0);
+        assert_eq!(intervals.components[0].upper[row], 0.0);
+      }
+    }
+  }
+}
+
+#[test]
+fn public_posterior_matches_direct_kernel_fit_and_prediction() {
+  use crate::mixed_mcmc::{McmcSettings, fit_mixed_mcmc};
+  use crate::posterior_uncertainty::{
+    ComponentColumns, DrawCoefficients, PosteriorDraws, PosteriorRows, PosteriorSimulation,
+    PosteriorTrend, posterior_component_intervals, simulate_posterior,
+  };
+
+  let dates = days(0..24);
+  let timestamps = as_numbers(&dates);
+  let values = sales(24);
+  let changepoints = [timestamps[12]];
+  let promotion: Vec<_> = (0..24).map(|day| f64::from(day % 3 == 0)).collect();
+  let modes = [ComponentMode::Additive];
+  let sampling = Sampling::new(25, 13);
+  let settings = McmcSettings {
+    chains: 4,
+    draws: 12,
+    warmup: 12,
+    seed: 13,
+  };
+  let model = Prophet {
+    changepoints: Changepoints::At(vec![dates[12]]),
+    weekly: BuiltIn::Off,
+    regressors: vec![Regressor::new("promotion")],
+    sampling: Some(sampling),
+    ..Prophet::default()
+  }
+  .fit(
+    &Rows::new(&dates).regressor("promotion", &promotion),
+    &values,
+  )
+  .unwrap();
+  let masks = |row_count| SeasonalityMaskView {
+    row_count,
+    component_count: 0,
+    values: &[],
+  };
+  let layout = AdditionalFeatureLayoutView {
+    prior_scales: &[10.0],
+    component_offsets: &[0],
+    component_counts: &[1],
+  };
+  let direct = fit_mixed_mcmc(
+    &timestamps,
+    &values,
+    MixedTrendInput::Linear {
+      changepoints: &changepoints,
+    },
+    &[],
+    masks(timestamps.len()),
+    FeatureMatrixView {
+      row_count: promotion.len(),
+      column_count: 1,
+      values: &promotion,
+    },
+    layout,
+    &modes,
+    0.05,
+    ScalingMode::AbsMax,
+    settings,
+    None,
+  )
+  .unwrap();
+  let MixedTrendModel::Linear(trend) = &direct.mean.trend else {
+    panic!("expected a linear trend");
+  };
+  let future_dates = days(23..26);
+  let future = as_numbers(&future_dates);
+  let feature_values = [0.0, 1.0, 0.0];
+  let rows = Rows::new(&future_dates).regressor("promotion", &feature_values);
+  let options = IntervalOptions {
+    samples: 61,
+    width: 0.9,
+    seed: 7,
+  };
+  let (forecast, intervals) = model.predict_with_intervals(&rows, options).unwrap();
+  let direct_forecast = predict_mixed_map(
+    &future,
+    direct.mean.target_scaling,
+    &direct.mean.trend,
+    direct.mean.noise_scale,
+    &[],
+    &[],
+    masks(future.len()),
+    FeatureMatrixView {
+      row_count: future.len(),
+      column_count: 1,
+      values: &feature_values,
+    },
+    layout,
+    &direct.mean.additional_coefficients,
+    &modes,
+  )
+  .unwrap();
+  let PosteriorSimulation::Intervals(direct_intervals) = simulate_posterior(
+    PosteriorDraws {
+      trend: PosteriorTrend::Linear {
+        time_origin: trend.time_origin,
+        time_scale: trend.time_scale,
+        changepoints: &changepoints,
+        scaling: direct.mean.target_scaling,
+      },
+      count: direct.draw_count,
+      values: &direct.draws,
+      modes: &modes,
+    },
+    PosteriorRows {
+      timestamps: &future,
+      features: &feature_values,
+      offsets: None,
+    },
+    SimulationOptions {
+      samples: options.samples,
+      interval_width: options.width,
+      seed: options.seed,
+    },
+    false,
+  )
+  .unwrap() else {
+    panic!("expected intervals");
+  };
+  let direct_ranges = posterior_component_intervals(
+    DrawCoefficients {
+      count: direct.draw_count,
+      values: &direct.draws,
+      trend_width: 3,
+      modes: &modes,
+    },
+    &future,
+    &feature_values,
+    ComponentColumns {
+      starts: &[0],
+      counts: &[1],
+    },
+    options.width,
+  )
+  .unwrap();
+
+  assert_eq!(direct.draw_count, 48);
+  assert_eq!(
+    model.diagnostics().unwrap().step_sizes,
+    direct.diagnostics.unwrap().step_sizes,
+  );
+
+  for (row, forecast_row) in direct_forecast
+    .values()
+    .as_chunks::<5>()
+    .0
+    .iter()
+    .enumerate()
+  {
+    assert_eq!(
+      [
+        forecast.trend[row],
+        forecast.additive[row],
+        forecast.multiplicative[row],
+        forecast.yhat[row],
+        forecast.components[0].values[row]
+      ],
+      *forecast_row,
+    );
+    assert_eq!(
+      [
+        intervals.trend_lower[row],
+        intervals.trend_upper[row],
+        intervals.yhat_lower[row],
+        intervals.yhat_upper[row]
+      ],
+      direct_intervals.values[row * 4..(row + 1) * 4],
+    );
+    assert_eq!(
+      [
+        intervals.components[0].lower[row],
+        intervals.components[0].upper[row]
+      ],
+      direct_ranges[row * 6 + 4..(row + 1) * 6],
+    );
+  }
+}
+
+#[test]
+fn constant_mixed_targets_keep_one_draw_without_sampling() {
+  let timestamps = days(0..24);
+  let rows = Rows::new(&timestamps);
+  let options = IntervalOptions {
+    samples: 17,
+    seed: 10,
+    ..IntervalOptions::default()
+  };
+  let values = [4.0; 24];
+
+  for growth in [Growth::Linear, Growth::Flat] {
+    let map = Prophet {
+      growth,
+      ..Prophet::default()
+    };
+    let (expected, map_intervals) = map
+      .fit(&rows, &values)
+      .unwrap()
+      .predict_with_intervals(&rows, options)
+      .unwrap();
+    let model = Prophet {
+      sampling: Some(Sampling::new(2, 8)),
+      ..map
+    }
+    .fit(&rows, &values)
+    .unwrap();
+    let (forecast, intervals) = model.predict_with_intervals(&rows, options).unwrap();
+
+    assert!(model.diagnostics().is_none());
+    assert_eq!(forecast, expected);
+    assert_eq!(intervals.yhat_lower, map_intervals.yhat_lower);
+    assert_eq!(intervals.yhat_upper, map_intervals.yhat_upper);
+    assert_eq!(intervals.trend_lower, map_intervals.trend_lower);
+    assert_eq!(intervals.trend_upper, map_intervals.trend_upper);
+    assert_eq!(intervals.components.len(), 1);
+    assert_eq!(intervals.components[0].lower, vec![0.0; timestamps.len()]);
+    assert_eq!(intervals.components[0].upper, vec![0.0; timestamps.len()]);
+  }
+}
+
+#[test]
+fn rejects_invalid_sampling_settings_and_trend_damping() {
+  use crate::mixed_mcmc::{MAX_CHAINS, MAX_DRAWS, MAX_WARMUP};
+
+  let timestamps = days(0..20);
+  let values = sales(20);
+  let rows = Rows::new(&timestamps).capacity(&[200.0; 20]);
+  let defaults = Sampling::new(2, 0);
+
+  for growth in [Growth::Linear, Growth::Flat, Growth::Logistic] {
+    for settings in [
+      Sampling::new(1, 0),
+      Sampling::new(2 * MAX_DRAWS, 0),
+      Sampling::new(usize::MAX, 0),
+      Sampling {
+        chains: 0,
+        ..defaults
+      },
+      Sampling {
+        chains: MAX_CHAINS + 1,
+        ..defaults
+      },
+      Sampling {
+        warmup: Some(MAX_WARMUP + 1),
+        ..defaults
+      },
+    ] {
+      let error = Prophet {
+        growth,
+        sampling: Some(settings),
+        ..Prophet::default()
+      }
+      .fit(&rows, &values)
+      .unwrap_err();
+
+      assert_eq!(error, Error::Sampling(McmcError::SamplingLimit));
+      assert!(error.to_string().contains("posterior sampling settings"));
+    }
+
+    let error = Prophet {
+      growth,
+      sampling: Some(defaults),
+      trend_half_life_days: Some(7.0),
+      ..Prophet::default()
+    }
+    .fit(&rows, &values)
+    .unwrap_err();
+
+    assert_eq!(error, Error::SamplingWithTrendHalfLife);
+    assert!(error.to_string().contains("trend half-life"));
   }
 }
