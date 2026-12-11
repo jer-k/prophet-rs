@@ -36,16 +36,10 @@ Symmetric spectral decomposition
 nalgebra 0.34.1, https://github.com/dimforge/nalgebra/tree/v0.34.1.
 Copyright the nalgebra authors, including Sebastien Crozet.
 Apache-2.0 terms are reproduced in apache-2.0-license.txt.
-The symmetric QR iteration in src/symmetric_eigen.rs is adapted from nalgebra's
-symmetric_eigen.rs, simplified to f64. Its Householder tridiagonalization
-adapts linalg/{symmetric_tridiagonal,householder}.rs and geometry/reflection.rs,
-with contiguous lower-triangle updates and Q assembly. Normalization and dot
-reductions still reuse the pinned nalgebra crate. The test-only frozen oracle
-in src/symmetric_eigen/reference.rs preserves the earlier implementation.
-The QR iteration follows Eigen 3.4.0's dynamic SelfAdjointEigenSolver and
-real JacobiRotation arithmetic, including its scaled deflation criterion.
-Householder tridiagonalization still comes from nalgebra, so this is not a
-bitwise port of Eigen.
+The test-only oracle in src/symmetric_eigen/reference.rs adapts the earlier
+implementation, which used nalgebra's Householder tridiagonalization and
+reflection arithmetic. The current decomposition uses the pinned crate for
+matrix storage.
 
 Reference-aligned exponential
 -----------------------------
@@ -65,11 +59,11 @@ Eigen 3.4.0, vendored by Stan Math commit
 58ad15b0847485d523aadd22cbae7add0a61b0e3.
 https://github.com/stan-dev/math/tree/58ad15b0847485d523aadd22cbae7add0a61b0e3/lib/eigen_3.4.0
 Copyright Julien Pommier (2007), Pedro Gonnet (2014), Gael Guennebaud
-(2008-2019), Jitse Niesen (2010), and Benoit Jacob (2009).
+(2008-2019), Jitse Niesen (2010), and Benoit Jacob (2009-2010).
 src/stan/eigen_math.rs adapts GenericPacketMathFunctions.h's double packet
 exponential to deterministic software lanes without an Eigen ABI or CPU SIMD
-requirement. src/symmetric_eigen.rs adapts the QR iteration and deflation from
-SelfAdjointEigenSolver.h and real rotations from Jacobi.h. Their modified
+requirement. src/symmetric_eigen.rs adapts Tridiagonalization.h, Householder.h,
+HouseholderSequence.h, SelfadjointMatrixVector.h, SelfadjointRank2Update.h,
+SelfAdjointEigenSolver.h and Jacobi.h for real-valued matrices. The modified
 source is available under MPL-2.0 in crates/prophet-core/src/ at
-https://github.com/jer-k/prophet-rs. The terms are reproduced in
-eigen-license.txt. No full Eigen eigensolver parity is claimed.
+https://github.com/jer-k/prophet-rs. The terms are reproduced in eigen-license.txt.

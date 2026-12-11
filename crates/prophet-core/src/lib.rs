@@ -56,3 +56,6 @@ mod symmetric_eigen;
 
 #[cfg(test)]
 mod reference_fixtures;
+
+#[cfg(test)]
+mod warm_start_fixtures;

@@ -2,6 +2,12 @@ use std::f64::consts::TAU;
 
 use crate::compensated_sum::CompensatedSum;
 
+#[cfg(any(
+  test,
+  not(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))
+))]
+mod trig;
+
 const MILLISECONDS_PER_DAY: f64 = 86_400_000.0;
 
 /// Maximum number of `f64` entries owned by one dense numerical buffer.
@@ -123,6 +129,15 @@ pub fn coefficient_count(seasonalities: &[FourierSeasonality]) -> Result<usize, 
   Ok(count)
 }
 
+// NumPy uses the platform libm for double-precision Fourier features.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+fn accurate_sin_cos(angle: f64) -> (f64, f64) {
+  (angle.sin(), angle.cos())
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")))]
+use trig::sin_cos as accurate_sin_cos;
+
 /// Generate Prophet-compatible epoch-day Fourier columns.
 ///
 /// Columns preserve component order, then increasing harmonic order, with sine
@@ -158,8 +173,7 @@ pub fn make_fourier_features(
           return Err(FourierError::NonFiniteResult { row, component });
         }
 
-        let sine = angle.sin();
-        let cosine = angle.cos();
+        let (sine, cosine) = accurate_sin_cos(angle);
 
         if !sine.is_finite() || !cosine.is_finite() {
           return Err(FourierError::NonFiniteResult { row, component });

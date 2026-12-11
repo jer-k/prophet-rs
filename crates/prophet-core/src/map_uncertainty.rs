@@ -513,6 +513,17 @@ pub(crate) struct PathSampler {
   remaining_steps: usize,
 }
 
+pub(crate) struct IntervalStorage {
+  pub(crate) all_paths: usize,
+  pub(crate) one_path: Option<usize>,
+}
+
+impl IntervalStorage {
+  pub(crate) fn prefer_one_path(&self) -> bool {
+    self.one_path.is_some_and(|bytes| bytes < self.all_paths)
+  }
+}
+
 impl PathSampler {
   pub(crate) fn new(
     process: PathProcess,
@@ -545,9 +556,30 @@ impl PathSampler {
     })
   }
 
-  pub(crate) fn prefer_one_path(&self, samples: usize) -> bool {
-    // Keeping two draws per row costs less than holding every expected event.
-    samples > 1 && self.expected > self.process.rows as f64
+  pub(crate) fn interval_storage(
+    &self,
+    samples: usize,
+    one_path_row_bytes: usize,
+    all_paths_terms_bytes: usize,
+  ) -> IntervalStorage {
+    let rows = self.process.rows;
+    let draw_bytes = 2 * size_of::<f64>();
+    let event_bytes = size_of::<PathEvent>();
+
+    // Compare storage unique to each route. Event counts are estimates from the
+    // Poisson mean. Both routes own the same output and share model preparation.
+    let all_paths = (self.expected * samples as f64).ceil() as usize * event_bytes
+      + samples * (size_of::<SimulationRng>() + draw_bytes)
+      + (samples + 1) * size_of::<usize>()
+      + all_paths_terms_bytes;
+    let one_path = checked_sample_cells(rows, samples).ok().map(|cells| {
+      self.expected.ceil() as usize * event_bytes + rows * one_path_row_bytes + cells * draw_bytes
+    });
+
+    IntervalStorage {
+      all_paths,
+      one_path,
+    }
   }
 
   fn draw(
@@ -805,7 +837,7 @@ pub fn simulate_map(
 
 pub use simulate_map as simulate_linear_flat;
 
-/// Keep only the current path when there are more events per sample than forecast rows.
+/// Keep only the current path and store every row draw for reduction.
 pub(crate) fn draw_one_path_at_a_time(
   mut sampler: PathSampler,
   samples: usize,
@@ -878,7 +910,7 @@ pub(crate) fn draw_one_path_at_a_time(
 }
 
 /// Reduce the same draws as `simulate_map` to intervals.
-/// Keep one row of draws at a time, or one path of changes for sparse forecasts.
+/// Store draws one row or one path at a time according to the estimated memory cost.
 pub fn simulate_intervals(
   model: SimulationTrend<'_>,
   noise_scale: f64,
@@ -888,7 +920,9 @@ pub fn simulate_intervals(
   let prepared = prepare(model, noise_scale, rows, options, checked_interval_budget)?;
   let count = rows.timestamps.len();
   let sampler = prepared.sampler(options)?;
-  if sampler.prefer_one_path(options.samples) {
+  let storage = sampler.interval_storage(options.samples, size_of::<PreparedRow<'_>>(), 0);
+
+  if storage.prefer_one_path() {
     let mut inputs = Vec::new();
     inputs
       .try_reserve_exact(count)
@@ -1396,14 +1430,9 @@ mod tests {
       scaling: SCALING,
     };
 
-    for (horizon, samples, one_path) in [
-      (3.875, 11, false),
-      (4.0, 11, false),
-      (4.125, 11, true),
-      (4.125, 1, false),
-      (4.125, 2, true),
-      (270.0, 11, true),
-    ] {
+    let mut exercised = [false; 2];
+
+    for (horizon, samples) in [(0.0, 11), (4.125, 11), (4.125, 1), (4.125, 2), (270.0, 11)] {
       let dates = [
         0.0,
         8.0,
@@ -1414,16 +1443,31 @@ mod tests {
       let options = SimulationOptions { samples, ..OPTIONS };
       let prepared = prepare(model, 0.2, input, options, checked_interval_budget).unwrap();
 
-      assert_eq!(
-        prepared.sampler(options).unwrap().prefer_one_path(samples),
-        one_path
+      let storage = prepared.sampler(options).unwrap().interval_storage(
+        samples,
+        size_of::<PreparedRow<'_>>(),
+        0,
       );
+      let one_path = storage.prefer_one_path();
+      exercised[usize::from(one_path)] = true;
 
-      let intervals = simulate_intervals(model, 0.2, input, options).unwrap();
+      PEAK_EVENT_CAPACITY.set(0);
       let draws = simulate_map(model, 0.2, input, options).unwrap();
+      let all_paths = PEAK_EVENT_CAPACITY.replace(0);
+      let intervals = simulate_intervals(model, 0.2, input, options).unwrap();
+      let interval_paths = PEAK_EVENT_CAPACITY.get();
+
+      if one_path {
+        assert!(interval_paths < all_paths);
+      } else {
+        assert_eq!(interval_paths, all_paths);
+      }
+
       let expected = reduce_intervals(&draws, options.interval_width).unwrap();
       assert_same_bits(&intervals.values, &expected.values);
     }
+
+    assert_eq!(exercised, [true; 2]);
   }
 
   #[test]

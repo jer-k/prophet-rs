@@ -431,13 +431,34 @@ fn sparse_posterior_intervals_keep_one_path_and_preserve_bound_bits() {
   let values = [LINEAR_DRAW, [3.0, 0.0, 0.5, 0.2, -0.3, 0.2]].concat();
   let draws = linear_draws(&values);
 
-  // Four rows, one changepoint, and just below or above four expected events per path.
-  for (end, requested, one_path) in [(49.0, 65, false), (51.0, 65, true), (511.0, 1, true)] {
+  let mut exercised = [false; 2];
+
+  for (end, requested) in [(30.0, 1), (51.0, 65), (511.0, 1)] {
     let opts = options(requested);
     let rows = PosteriorRows {
       timestamps: &[0.0, 15.0, 25.0, end],
       ..rows(&FEATURES)
     };
+
+    let total =
+      posterior_sample_count(rows.timestamps.len(), requested, draws.count, false).unwrap();
+    let sampler = PathSampler::new(
+      PathProcess {
+        rows: rows.timestamps.len(),
+        horizon: horizon(&draws, rows).unwrap(),
+        rate: 1.0,
+      },
+      opts,
+      total,
+    )
+    .unwrap();
+    let storage = sampler.interval_storage(
+      total,
+      size_of::<CachedRow<'_>>(),
+      draws.count * size_of::<RowTerms>(),
+    );
+    let one_path = storage.prefer_one_path();
+    exercised[usize::from(one_path)] = true;
 
     PEAK_EVENT_CAPACITY.set(0);
     let PosteriorSimulation::Samples(samples) =
@@ -471,12 +492,74 @@ fn sparse_posterior_intervals_keep_one_path_and_preserve_bound_bits() {
       assert_eq!(interval_paths, all_paths);
     }
   }
+
+  assert_eq!(exercised, [true; 2]);
+}
+
+#[test]
+fn few_paths_with_many_forecast_rows_keep_all_events() {
+  let values = [LINEAR_DRAW, [3.0, 0.0, 0.5, 0.2, -0.3, 0.2]].concat();
+  let draws = linear_draws(&values);
+  let count = 200_000;
+  let mut dates = vec![0.0; count];
+  dates[count - 1] = 2_000_020.0;
+  let features = vec![0.0; 2 * count];
+  let rows = PosteriorRows {
+    timestamps: &dates,
+    features: &features,
+    offsets: None,
+  };
+  let opts = SimulationOptions {
+    seed: 17,
+    ..options(2)
+  };
+
+  let sampler = PathSampler::new(
+    PathProcess {
+      rows: count,
+      horizon: horizon(&draws, rows).unwrap(),
+      rate: 1.0,
+    },
+    opts,
+    2,
+  )
+  .unwrap();
+  let storage = sampler.interval_storage(
+    2,
+    size_of::<CachedRow<'_>>(),
+    draws.count * size_of::<RowTerms>(),
+  );
+
+  assert!(storage.all_paths < storage.one_path.unwrap());
+
+  PEAK_EVENT_CAPACITY.set(0);
+  let PosteriorSimulation::Samples(samples) = simulate_posterior(draws, rows, opts, true).unwrap()
+  else {
+    panic!("expected samples");
+  };
+  let all_paths = PEAK_EVENT_CAPACITY.replace(0);
+  let expected = reduce_intervals(&samples, opts.interval_width).unwrap();
+
+  let PosteriorSimulation::Intervals(actual) =
+    simulate_posterior(draws, rows, opts, false).unwrap()
+  else {
+    panic!("expected intervals");
+  };
+
+  assert_eq!(PEAK_EVENT_CAPACITY.get(), all_paths);
+  assert!(
+    actual
+      .values
+      .iter()
+      .map(|v| v.to_bits())
+      .eq(expected.values.iter().map(|v| v.to_bits()))
+  );
 }
 
 #[test]
 fn sparse_posterior_intervals_report_the_first_row_major_error() {
   let rows = PosteriorRows {
-    timestamps: &[51.0, 0.0],
+    timestamps: &[511.0, 0.0],
     features: &[1e308, 0.0, 0.0, 1e308],
     offsets: Some(SampleOffsets {
       rows: &[0],

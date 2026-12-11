@@ -270,6 +270,8 @@ struct PreparedRow<'a> {
   offsets: Option<(&'a [f64], &'a [f64])>,
 }
 
+type CachedRow<'a> = (PreparedRow<'a>, Result<RowTerms, SimulationError>);
+
 impl<'a> PreparedRow<'a> {
   fn new(
     draws: PosteriorDraws<'_>,
@@ -547,8 +549,14 @@ pub fn simulate_posterior(
     total,
   )?;
   let delta_scale = |sample| delta_scales.get(sample / per_draw).copied().unwrap_or(0.0);
-  if !samples_output && sampler.prefer_one_path(total) {
-    let mut inputs = Vec::new();
+  let storage = sampler.interval_storage(
+    total,
+    size_of::<CachedRow<'_>>(),
+    draws.count * size_of::<RowTerms>(),
+  );
+
+  if !samples_output && storage.prefer_one_path() {
+    let mut inputs: Vec<CachedRow<'_>> = Vec::new();
     inputs
       .try_reserve_exact(count)
       .map_err(|_| SimulationError::ResourceLimit)?;
