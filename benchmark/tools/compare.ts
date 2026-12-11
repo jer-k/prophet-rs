@@ -120,7 +120,8 @@ export const compareRuns = Effect.fn("benchmark.results.compare")(function* (
   const before = yield* loadRunEvidence(beforeDirectory);
   const after = yield* loadRunEvidence(afterDirectory);
 
-  const hardwareMatches =
+  // The manifest's original platform fields describe timing, including in historical runs.
+  const timingHardwareMatches =
     before.manifest.containerPlatform === after.manifest.containerPlatform &&
     before.manifest.emulated === after.manifest.emulated &&
     before.manifest.hostProcessor === after.manifest.hostProcessor;
@@ -135,7 +136,7 @@ export const compareRuns = Effect.fn("benchmark.results.compare")(function* (
     });
 
   const environmentsMatch =
-    hardwareMatches &&
+    timingHardwareMatches &&
     runtimeIdentity(before.rust.environment) === runtimeIdentity(after.rust.environment) &&
     runtimeIdentity(before.python.environment) === runtimeIdentity(after.python.environment);
 

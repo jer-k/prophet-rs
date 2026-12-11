@@ -35,6 +35,6 @@ COPY --from=build /usr/local/bin/prophet-rs-benchmark /usr/local/bin/
 COPY --from=report-dependencies /workspace/node_modules/effect ./node_modules/effect
 COPY --from=report-dependencies /workspace/node_modules/effect-prophet ./node_modules/effect-prophet
 COPY package.json ./
-COPY benchmark/tools/artifacts.ts benchmark/tools/case.ts benchmark/tools/result.ts benchmark/tools/report.ts benchmark/tools/report-cli.ts benchmark/tools/uncertainty.ts ./benchmark/tools/
+COPY benchmark/tools/artifacts.ts benchmark/tools/case.ts benchmark/tools/container-platform.ts benchmark/tools/result.ts benchmark/tools/report.ts benchmark/tools/report-cli.ts benchmark/tools/uncertainty.ts ./benchmark/tools/
 
 CMD ["prophet-rs-benchmark"]

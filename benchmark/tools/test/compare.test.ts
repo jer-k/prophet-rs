@@ -53,6 +53,36 @@ describe("benchmark developer comparisons", () => {
     }
   });
 
+  it("compares native ARM timings with a legacy single-platform run despite an emulated accuracy stage", async () => {
+    const fixture = await makeRunFixture();
+
+    try {
+      const nativeArm = { containerPlatform: "linux/arm64", emulated: false };
+      const correctnessPlatform = { platform: "linux/amd64", emulated: true };
+      const before = await fixture.writeRun("single-platform", { platforms: nativeArm });
+      const after = await fixture.writeRun("split-platforms", {
+        platforms: { ...nativeArm, correctnessPlatform },
+      });
+
+      const matching = await Effect.runPromise(compareRuns(before, after));
+
+      expect(matching).toContain("Environment: **matched**");
+      expect(matching).toContain("| passed | passed | compared |");
+      expect(matching).toContain("| warm-fit |");
+
+      const different = await fixture.writeRun("emulated-timing", {
+        platforms: { containerPlatform: "linux/amd64", emulated: true, correctnessPlatform },
+      });
+
+      const mismatched = await Effect.runPromise(compareRuns(before, different));
+
+      expect(mismatched).toContain("Environment: **different; timings withheld**");
+      expect(mismatched).not.toContain("| warm-fit |");
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
   it("flags consistently slower or faster phases and names a changed timing harness", async () => {
     const fixture = await makeRunFixture();
 

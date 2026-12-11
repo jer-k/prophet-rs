@@ -24,13 +24,17 @@ x-runtime: &runtime
     - ../../evidence:/workspace/benchmark/evidence:ro
     - ${BENCHMARK_HOST_RUN_DIRECTORY:?BENCHMARK_HOST_RUN_DIRECTORY is required}:/results
 
+x-images:
+  adapter: &adapter-image prophet-rs/benchmark-rust:local-${BENCHMARK_IMAGE_ARCH:?BENCHMARK_IMAGE_ARCH is required}
+  python: &python-image prophet-rs/benchmark-python:1.4.0-${BENCHMARK_IMAGE_ARCH:?BENCHMARK_IMAGE_ARCH is required}
+
 services:
   prophet-rs-benchmark:
     <<: *runtime
     build:
       context: ../../..
       dockerfile: benchmark/tools/runtime/docker/prophet-rs.Dockerfile
-    image: prophet-rs/benchmark-rust:local
+    image: *adapter-image
     environment:
       <<: *runtime-environment
       BENCHMARK_OUTPUT_PATH: /results/prophet-rs.json
@@ -40,14 +44,14 @@ services:
     build:
       context: ../../..
       dockerfile: benchmark/tools/runtime/docker/python-prophet.Dockerfile
-    image: prophet-rs/benchmark-python:1.4.0
+    image: *python-image
     environment:
       <<: *runtime-environment
       BENCHMARK_OUTPUT_PATH: /results/python-prophet.json
 
   benchmark-report:
     <<: *runtime
-    image: prophet-rs/benchmark-rust:local
+    image: *adapter-image
     command: [node, benchmark/tools/report-cli.ts]
     environment:
       <<: *runtime-environment
@@ -57,7 +61,7 @@ services:
   # Differential runs reuse the benchmark images; the run directory holds cases and outcomes.
   prophet-rs-differential:
     <<: *runtime
-    image: prophet-rs/benchmark-rust:local
+    image: *adapter-image
     command: [prophet-rs-benchmark, --differential]
     environment:
       <<: *runtime-environment
@@ -65,7 +69,7 @@ services:
 
   python-prophet-differential:
     <<: *runtime
-    image: prophet-rs/benchmark-python:1.4.0
+    image: *python-image
     command:
       [/opt/prophet-rs-benchmark/bin/python, benchmark/tools/adapters/python-differential.py]
     environment:
@@ -75,7 +79,7 @@ services:
   # Reruns the unchanged CmdStan oracle on requested cases with one-ulp input changes.
   python-prophet-perturbation:
     <<: *runtime
-    image: prophet-rs/benchmark-python:1.4.0
+    image: *python-image
     command:
       [
         /opt/prophet-rs-benchmark/bin/python,

@@ -437,6 +437,36 @@ describe("linear fit-quality acceptance with deferred stationarity", () => {
 });
 
 describe("benchmark reporting", () => {
+  it("reports correctness emulation separately from native timings", async () => {
+    const [manifest, cases, adapter, python] = await Promise.all([
+      Effect.runPromise(
+        parseRunManifest({
+          ...manifestInput,
+          correctnessPlatform: { platform: "linux/amd64", emulated: true },
+        }),
+      ),
+      Effect.runPromise(parseReportCases([caseInput])),
+      Effect.runPromise(parseImplementationResult(makeResultInput("prophet-rs", 100))),
+      Effect.runPromise(parseImplementationResult(makeResultInput("python-prophet", 200))),
+    ]);
+
+    const report = buildBenchmarkReport(manifest, cases, adapter, python, new Set(["fixed-v1"]));
+    const markdown = renderBenchmarkMarkdown(report);
+
+    expect(report.correctness[0]?.status).toBe("passed");
+    expect(report.timings).toHaveLength(2);
+    expect(markdown).toContain("Correctness platform: `linux/amd64` (emulated)");
+    expect(markdown).toContain("Timing platform: `linux/arm64` (native)");
+    expect(markdown).not.toContain("**Warning:**");
+
+    const overridden = renderBenchmarkMarkdown({
+      ...report,
+      run: { ...manifest, correctnessPlatform: { platform: "linux/arm64", emulated: false } },
+    });
+
+    expect(overridden).toContain("**Warning:** The Python oracle uses `linux/arm64`");
+  });
+
   it("requires country proof and pinned identity even when both adapters omit it", async () => {
     const snapshot = {
       snapshotId: `sha256:${"a".repeat(64)}`,
@@ -731,7 +761,8 @@ describe("benchmark reporting", () => {
     );
     expect(report.timings).toHaveLength(2);
     expect(markdown).toContain("Absolute timings");
-    expect(markdown).toContain("native architecture");
+    expect(markdown).toContain("Correctness platform: `linux/arm64` (native)");
+    expect(markdown).toContain("Timing platform: `linux/arm64` (native)");
     expect(markdown).toContain("Apple M4 Pro");
     expect(markdown.toLowerCase()).not.toContain("speedup");
     expect(markdown.toLowerCase()).not.toContain("winner");

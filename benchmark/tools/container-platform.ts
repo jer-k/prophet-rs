@@ -43,3 +43,27 @@ export const resolveContainerPlatform = (
     emulated: selected !== hostPlatform,
   };
 };
+
+/**
+ * The CmdStan oracle platform that the fixtures and CI judge against. On arm64, Eigen fuses the
+ * GLM matrix-vector products with FMA. The unfused amd64 products can take a different optimizer path.
+ */
+export const referenceOraclePlatform: BenchmarkContainerPlatform = "linux/amd64";
+
+/** Why a run's verdicts may differ from CI and the fixtures, or `undefined` on the reference oracle. */
+export const oraclePlatformWarning = (platform: string): string | undefined =>
+  platform === referenceOraclePlatform
+    ? undefined
+    : `The Python oracle uses \`${platform}\`, not \`${referenceOraclePlatform}\` as in CI and the fixtures. CmdStan's arithmetic differs between the two, so verdicts on chaotic cases may differ from theirs.`;
+
+/** Resolve the untimed accuracy reference and the timed execution platform. */
+export const resolveBenchmarkPlatforms = (hostArchitecture: string, override?: string) => ({
+  correctness: resolveContainerPlatform(hostArchitecture, override, referenceOraclePlatform),
+  timing: resolveContainerPlatform(hostArchitecture, override),
+});
+
+/** Select both the Compose platform and the matching architecture-specific image tags. */
+export const composePlatformEnvironment = (platform: BenchmarkContainerPlatform) => ({
+  BENCHMARK_CONTAINER_PLATFORM: platform,
+  BENCHMARK_IMAGE_ARCH: platform === "linux/amd64" ? "amd64" : "arm64",
+});

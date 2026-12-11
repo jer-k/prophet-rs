@@ -76,6 +76,7 @@ export const makeRunFixture = async () => {
       readonly failed?: boolean;
       readonly case?: BenchmarkCase;
       readonly processor?: string;
+      readonly platforms?: Pick<RunManifest, "containerPlatform" | "emulated" | "correctnessPlatform">;
       readonly gateHash?: string;
       readonly calendarGateHash?: string;
       readonly harnessHash?: string;
@@ -87,6 +88,7 @@ export const makeRunFixture = async () => {
 
     const manifest = {
       ...baseManifest,
+      ...options.platforms,
       runId,
       selectedCases: [selectedCase.id],
       hostProcessor: options.processor ?? baseManifest.hostProcessor,

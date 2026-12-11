@@ -4,16 +4,19 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { commandOutput, runCommand } from "./commands.ts";
-import { resolveContainerPlatform } from "./container-platform.ts";
+import {
+  composePlatformEnvironment,
+  oraclePlatformWarning,
+  referenceOraclePlatform,
+  resolveContainerPlatform,
+} from "./container-platform.ts";
 import {
   applyOracleChecks,
   buildDifferentialReport,
   failingVerdicts,
   oraclePerturbations,
-  oraclePlatformWarning,
   parseOutcomeLines,
   parsePerturbedOutcomeLines,
-  referenceOraclePlatform,
   renderDifferentialMarkdown,
   selectOracleChecks,
   type DifferentialCaseResult,
@@ -120,7 +123,7 @@ const main = async (): Promise<void> => {
     referenceOraclePlatform,
   );
 
-  const warning = oraclePlatformWarning(platform);
+  const warning = oraclePlatformWarning(platform.platform);
 
   await mkdir(resolve(runDirectory, "mismatches"), { recursive: true });
   await writeFile(resolve(runDirectory, "cases.json"), `${JSON.stringify(cases)}\n`);
@@ -157,7 +160,7 @@ const main = async (): Promise<void> => {
 
   const environment: NodeJS.ProcessEnv = {
     ...process.env,
-    BENCHMARK_CONTAINER_PLATFORM: platform.platform,
+    ...composePlatformEnvironment(platform.platform),
     BENCHMARK_HOST_RUN_DIRECTORY: runDirectory,
   };
 

@@ -1,10 +1,7 @@
 import { Schema } from "effect";
 
 import { BenchmarkDatasetSchema, MapWorkloadSchema, type BenchmarkDataset } from "./case.ts";
-import type {
-  BenchmarkContainerPlatform,
-  ContainerPlatformResolution,
-} from "./container-platform.ts";
+import { oraclePlatformWarning, type ContainerPlatformResolution } from "./container-platform.ts";
 import {
   compareForecast,
   emptyDifferences,
@@ -684,18 +681,6 @@ export const applyOracleChecks = (
   return { ...report, counts: countVerdicts(results), results };
 };
 
-/**
- * The CmdStan oracle platform that the fixtures and CI judge against. On arm64, Eigen fuses the
- * GLM matrix-vector products with FMA. The unfused amd64 products can take a different optimizer path.
- */
-export const referenceOraclePlatform: BenchmarkContainerPlatform = "linux/amd64";
-
-/** Why a run's verdicts may differ from CI and the fixtures, or `undefined` on the reference oracle. */
-export const oraclePlatformWarning = (oracle: ContainerPlatformResolution): string | undefined =>
-  oracle.platform === referenceOraclePlatform
-    ? undefined
-    : `The Python oracle uses \`${oracle.platform}\`, not \`${referenceOraclePlatform}\` as in CI and the fixtures. CmdStan's arithmetic differs between the two, so verdicts on chaotic cases may differ from theirs.`;
-
 /** The complete machine-readable result of one differential run. */
 export interface DifferentialReport {
   readonly schemaVersion: 1;
@@ -844,7 +829,7 @@ export const renderDifferentialMarkdown = (report: DifferentialReport): string =
     ? `emulated on a \`${report.oracle.nativePlatform}\` host`
     : "native";
 
-  const warning = oraclePlatformWarning(report.oracle);
+  const warning = oraclePlatformWarning(report.oracle.platform);
 
   const lines = [
     "# Differential comparison against Python Prophet",

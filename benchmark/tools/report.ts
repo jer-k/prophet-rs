@@ -5,6 +5,7 @@ import { maximumSampleCells } from "effect-prophet";
 
 import type { BenchmarkCase, BenchmarkPhase } from "./case.ts";
 import { caseProjectionEvidence, caseTimingEvidence, timingComparison } from "./result.ts";
+import { oraclePlatformWarning } from "./container-platform.ts";
 import type {
   BenchmarkImplementation,
   BenchmarkMeasurement,
@@ -1742,14 +1743,19 @@ export const renderBenchmarkMarkdown = (report: BenchmarkReport): string => {
     }
   }
 
+  const { containerPlatform, emulated } = report.run;
+  const accuracy = report.run.correctnessPlatform ?? { platform: containerPlatform, emulated };
+  const warning = oraclePlatformWarning(accuracy.platform);
+
   lines.push(
     "",
     "## Provenance",
     "",
     `- Git revision: \`${report.run.gitRevision}\`${report.run.gitDirty ? " (dirty)" : ""}`,
     `- Host: \`${report.run.hostPlatform} ${report.run.hostRelease}/${report.run.hostArchitecture}\` (\`${report.run.hostProcessor}\`)`,
-    `- Container platform: \`${report.run.containerPlatform}\``,
-    `- Execution mode: ${report.run.emulated ? "architecture-emulated diagnostic run" : "native architecture"}`,
+    `- Correctness platform: \`${accuracy.platform}\` (${accuracy.emulated ? "emulated" : "native"})`,
+    `- Timing platform: \`${containerPlatform}\` (${emulated ? "emulated" : "native"})`,
+    ...(warning === undefined ? [] : [`- **Warning:** ${warning}`]),
     `- Selected cases: ${report.run.selectedCases.map((value) => `\`${value}\``).join(", ")}`,
     "- Commands:",
     ...report.run.commands.map((command) => `  - \`${command}\``),
@@ -1760,7 +1766,7 @@ export const renderBenchmarkMarkdown = (report: BenchmarkReport): string => {
 
   for (const entry of report.environments) {
     lines.push(
-      `### ${entry.implementation}`,
+      `### ${entry.implementation} timing environment`,
       "",
       `- Runtime: \`${entry.environment.runtime} ${entry.environment.runtimeVersion}\``,
       `- Container: \`${entry.environment.operatingSystem}/${entry.environment.architecture}\``,

@@ -498,8 +498,12 @@ export const RunManifestSchema = Schema.Struct({
   hostRelease: NonEmptyString,
   hostArchitecture: NonEmptyString,
   hostProcessor: NonEmptyString,
+  // These fields describe the timing environment, or both stages for single-platform runs.
   containerPlatform: NonEmptyString,
   emulated: Schema.Boolean,
+  correctnessPlatform: Schema.optionalKey(
+    Schema.Struct({ platform: NonEmptyString, emulated: Schema.Boolean }),
+  ),
   selectedCases: Schema.Array(NonEmptyString),
   commands: Schema.Array(NonEmptyString),
   inputHashes: Schema.Array(EnvironmentValueSchema),

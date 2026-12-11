@@ -19,6 +19,8 @@ describe("benchmark docker cleanup", () => {
     expect(calls.flat()).not.toContain("volume");
     expect(calls.flat()).not.toContain("system");
     expect(calls[1]).toContain("label=org.prophet-rs.benchmark=true");
+    expect(calls[1]).not.toContain("--all");
+    expect(calls[1]).not.toContain("-a");
     expect(calls[0]).toContain("prophet-rs-benchmark");
   });
 

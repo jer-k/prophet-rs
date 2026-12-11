@@ -5,10 +5,15 @@ import { fileURLToPath } from "node:url";
 export const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
 
 /** Run a command from the repository root and return its trimmed standard output. */
-export const commandOutput = (command: string, args: ReadonlyArray<string>): string => {
+export const commandOutput = (
+  command: string,
+  args: ReadonlyArray<string>,
+  environment?: NodeJS.ProcessEnv,
+): string => {
   const result = spawnSync(command, args, {
     cwd: projectRoot,
     encoding: "utf8",
+    env: environment,
   });
 
   if (result.status !== 0) {

@@ -14,6 +14,7 @@ export const dockerCleanupCommands: ReadonlyArray<CleanupCommand> = [
     args: ["buildx", "prune", "--builder", benchmarkBuilderName, "--force", "--max-used-space", "8GB"],
   },
   {
+    // Pruning only dangling images keeps the current tag for each architecture.
     description: "removing superseded benchmark images",
     args: ["image", "prune", "--force", "--filter", "label=org.prophet-rs.benchmark=true"],
   },

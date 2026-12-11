@@ -41,11 +41,11 @@ npm run benchmark -- --suite flat
 npm run benchmark -- --no-build --case map-events-small
 ```
 
-Rebuild after source/adapter changes; `--no-build` deliberately reuses existing images.
-Apple Silicon uses `linux/arm64`; x64 uses `linux/amd64`. An explicit
-`BENCHMARK_CONTAINER_PLATFORM=linux/amd64` override is recorded as emulated on ARM. The
-[differential comparison](#differential-comparison) uses `linux/amd64` on every host instead
-([Oracle platform](#oracle-platform)).
+Rebuild after source or adapter changes. With `--no-build`, the images for both stages must
+already exist. The untimed correctness stage uses `linux/amd64` by default. Timing uses the host
+architecture, `linux/arm64` on Apple Silicon and `linux/amd64` on x64. The run manifest and report
+record the platform and emulation status for each stage. See [Oracle platform](#oracle-platform)
+for the override.
 
 Each run freezes **only selected cases**, including configuration, gates, input hashes and
 requested forecast timestamps in order.
@@ -58,7 +58,8 @@ required fitted noise scale. Cases pass the adapter checks and the cross-languag
 gate before timing. The final report requires one valid measurement per implementation, case, independent
 run and declared phase, with the declared sample count. Missing, duplicate or invalid timing
 evidence fails the case and suppresses all its timings. Incomplete infrastructure attempts stay
-local and cannot be retained as complete evidence.
+local and cannot be retained as complete evidence. Forecast comparisons use the untimed
+correctness records.
 
 ```text
 results/runs/<run-id>/
@@ -93,7 +94,9 @@ Each comparison opens with a **What changed** summary: added and removed cases, 
 contract changes, and investigation flags that appeared, cleared or changed value.
 
 Timings are compared for every case that passed in both runs with an unchanged contract and
-input, on matching hardware and runtime metadata, using medians recomputed from all raw samples.
+input, on matching timing platforms, hardware and runtime metadata, using medians recomputed
+from all raw samples. Older runs used one platform for both stages. Their recorded platform is
+used for timing comparisons.
 The header names changed **correctness gates** (`case.ts`, `report.ts`, `report-cli.ts`,
 `comparisons.json`, `result.ts`) and a changed **timing harness** (the
 Rust and Python adapters). Changed gates alter how outcomes are judged, not
@@ -141,8 +144,8 @@ are diagnostic only and must not replace these.
 2. **Run the trends one at a time.** `--suite` selects every declared case of a trend, so a case
    added since the last refresh is included without listing it. A case belongs to the suite of
    the growth type it exercises; uncertainty and evaluation cases follow their source case.
-   Overlapping runs compete for CPU and distort timings. Each run builds the native Rust and Python
-   images, so allow time for the first one:
+   Overlapping runs compete for CPU and distort timings. Allow time for the first build of the
+   Rust and Python images for each architecture:
 
    ```sh
    npm run benchmark -- --suite linear
@@ -307,22 +310,22 @@ so in-sample predictions can differ from the fit on both sides; prophet-rs repro
 
 ### Oracle platform
 
-Both adapters run on Linux with Debian bookworm glibc. Differential runs default to
-`linux/amd64` on every host, with emulation on Apple Silicon. That pairs the Rust adapter's
-native sine and cosine with the Python environment's and keeps the CmdStan oracle on its
+Both adapters run on Linux with Debian bookworm glibc. Benchmark correctness and the
+differential default to `linux/amd64`, with emulation on Apple Silicon. That pairs the Rust
+adapter's native sine and cosine with the Python environment's and keeps the CmdStan oracle on its
 unfused x86-64 likelihood arithmetic. Its arm64 build uses fused multiply-add. A last-bit
 difference can change the optimizer path on an ill-conditioned input.
 
-`BENCHMARK_CONTAINER_PLATFORM` overrides the platform. A run on any other platform prints a
-warning. The report and job summary record the platform and whether it was emulated. Benchmarks
-default to the host architecture.
+Setting `BENCHMARK_CONTAINER_PLATFORM` explicitly selects the platform for both benchmark stages
+and for the differential. An accuracy run on a platform other than `linux/amd64` prints a warning.
+The reports record the chosen platform and whether it was emulated. Benchmark samples come from
+the timing stage, which runs natively unless explicitly overridden.
 
-The default logistic case `logistic-reconcile-defaults-rate-changes` exhibits this sensitivity
-with 365 daily observations, weekly seasonality, and changing capacity. Across all 455 prediction
-rows, Python 1.4.0 on Linux amd64 differed from the retained Linux arm64 forecast by up to 0.04061
-(0.01694 over the 90 future rows), above the case's approximately 0.02947 all-row forecast
-tolerance. Native macOS arm64 Rust differed from the retained forecast by up to 0.15915 (0.02757
-over the future rows).
+The default logistic case `logistic-reconcile-defaults-rate-changes` shows why the accuracy gate
+pins the oracle architecture. With 365 daily observations, weekly seasonality, and changing
+capacity, Python 1.4.0 on Linux amd64 and arm64 differed by up to 0.04061 across all 455
+prediction rows (0.01694 over the 90 future rows), above the case's approximately 0.02947
+all-row forecast tolerance.
 
 Seven entries in the training Fourier matrix differed by one ULP between native macOS arm64
 Rust and Python Linux amd64. Supplying Rust's Fourier values to Python reproduced the native
@@ -375,18 +378,23 @@ After building the pinned Python image, run its pandas/Prophet conversion, model
 worker failure regressions:
 
 ```sh
-docker run --rm --network none --read-only --tmpfs /tmp \
+docker run --rm --platform linux/amd64 --network none --read-only --tmpfs /tmp \
   -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
   -v "$PWD/benchmark/tools/adapters:/workspace/benchmark/tools/adapters:ro" \
   -v "$PWD/benchmark/tools/test/adapters:/workspace/benchmark/tools/test/adapters:ro" \
   -v "$PWD/benchmark/inputs:/workspace/benchmark/inputs:ro" \
   -v "$PWD/benchmark/cases:/workspace/benchmark/cases:ro" \
-  prophet-rs/benchmark-python:1.4.0 \
+  prophet-rs/benchmark-python:1.4.0-amd64 \
   /opt/prophet-rs-benchmark/bin/python \
   /workspace/benchmark/tools/test/adapters/python-prophet.test.py
 ```
 
 ## Docker storage
+
+The runner builds an adapter image and a Python image for each platform used by the run.
+Each tag ends in `-amd64` or `-arm64`, so both versions can coexist locally. The differential
+reuses the same tags. Cleanup prunes superseded untagged images and keeps the current images
+for both platforms.
 
 `run --rm` removes containers, not images or BuildKit cache. Results are host mounts; no persistent
 runtime volumes are created. `npm run benchmark` builds on the isolated `prophet-rs-benchmark`

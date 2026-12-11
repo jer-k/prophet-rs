@@ -12,7 +12,11 @@ import { commandOutput, projectRoot, runCommand } from "./commands.ts";
 import { loadInputDataset, selectPredictionRows } from "./inputs.ts";
 import { loadRunEvidence } from "./stored-results.ts";
 import { resolveRunReference } from "./references.ts";
-import { resolveContainerPlatform } from "./container-platform.ts";
+import {
+  composePlatformEnvironment,
+  oraclePlatformWarning,
+  resolveBenchmarkPlatforms,
+} from "./container-platform.ts";
 import { benchmarkBuilderName, ensureBenchmarkBuilder } from "./docker-builder.ts";
 import { cleanupDockerStorage } from "./docker-cleanup.ts";
 import type { RunManifest } from "./result.ts";
@@ -218,6 +222,8 @@ const main = async (): Promise<void> => {
       resolve(benchmarkRoot, "tools/case.ts"),
       resolve(benchmarkRoot, "tools/inputs.ts"),
       resolve(benchmarkRoot, "tools/run.ts"),
+      resolve(benchmarkRoot, "tools/container-platform.ts"),
+      composePath,
       resolve(benchmarkRoot, "tools/report.ts"),
       resolve(benchmarkRoot, "tools/report-cli.ts"),
       resolve(benchmarkRoot, "tools/adapters/evaluation.py"),
@@ -239,18 +245,38 @@ const main = async (): Promise<void> => {
 
   const hostArchitecture = process.arch;
 
-  const platformResolution = resolveContainerPlatform(
+  const { correctness, timing } = resolveBenchmarkPlatforms(
     hostArchitecture,
     process.env.BENCHMARK_CONTAINER_PLATFORM,
   );
 
-  const containerPlatform = platformResolution.platform;
+  const warning = oraclePlatformWarning(correctness.platform);
 
-  const commands = ["correctness", "timing"].flatMap((stage) => [
-    `BENCHMARK_STAGE=${stage} BENCHMARK_CONTAINER_PLATFORM=${containerPlatform} docker compose -f benchmark/tools/runtime/compose.yaml run --rm prophet-rs-benchmark`,
-    `BENCHMARK_STAGE=${stage} BENCHMARK_CONTAINER_PLATFORM=${containerPlatform} docker compose -f benchmark/tools/runtime/compose.yaml run --rm python-prophet-benchmark`,
-    `BENCHMARK_REPORT_MODE=${stage === "correctness" ? "eligibility" : "final"} BENCHMARK_CONTAINER_PLATFORM=${containerPlatform} docker compose -f benchmark/tools/runtime/compose.yaml run --rm benchmark-report`,
+  if (warning !== undefined) process.stderr.write(`Warning: ${warning}\n`);
+
+  const adapters = ["prophet-rs-benchmark", "python-prophet-benchmark"] as const;
+  const stages = [
+    { stage: "correctness", reportMode: "eligibility", platform: correctness.platform },
+    { stage: "timing", reportMode: "final", platform: timing.platform },
+  ] as const;
+
+  const steps = stages.flatMap(({ stage, reportMode, platform }) => [
+    ...adapters.map((service) => ({
+      service,
+      environment: { ...composePlatformEnvironment(platform), BENCHMARK_STAGE: stage },
+    })),
+    {
+      service: "benchmark-report",
+      environment: { ...composePlatformEnvironment(platform), BENCHMARK_REPORT_MODE: reportMode },
+    },
   ]);
+
+  const runArgs = ["run", "--rm", "--no-deps"];
+  const commands = steps.map(({ service, environment }) => {
+    const assignments = Object.entries(environment).map(([key, value]) => `${key}=${value}`);
+
+    return [...assignments, "docker", "compose", "-f", "benchmark/tools/runtime/compose.yaml", ...runArgs, service].join(" ");
+  });
 
   // Build on the GC-capped builder unless the caller picked one; cleanup inherits the same choice.
   if (process.env.BUILDX_BUILDER === undefined) {
@@ -262,7 +288,6 @@ const main = async (): Promise<void> => {
     ...process.env,
     BENCHMARK_CASE_IDS: selectedCases.join(","),
     BENCHMARK_CASES_PATH: "/results/cases.json",
-    BENCHMARK_CONTAINER_PLATFORM: containerPlatform,
     BENCHMARK_HOST_RUN_DIRECTORY: runDirectory,
   };
 
@@ -270,32 +295,28 @@ const main = async (): Promise<void> => {
 
   dockerStorageUsed = true;
 
-  if (arguments_.build) {
-    runCommand("docker", [...compose, "build"], environment);
-  }
+  const containerImages = [...new Set(stages.map(({ platform }) => platform))].flatMap(
+    (platform) => {
+      const stageEnvironment = { ...environment, ...composePlatformEnvironment(platform) };
 
-  const containerImages = [
-    {
-      name: "prophet-rs/benchmark-rust:local",
-      value: commandOutput("docker", [
-        "image",
-        "inspect",
-        "prophet-rs/benchmark-rust:local",
-        "--format",
-        "{{.Id}}",
-      ]),
+      if (arguments_.build) {
+        runCommand("docker", [...compose, "build", ...adapters], stageEnvironment);
+      }
+
+      const images = commandOutput(
+        "docker",
+        [...compose, "config", "--images", ...adapters],
+        stageEnvironment,
+      )
+        .split(/\r?\n/u)
+        .sort();
+
+      return images.map((name) => ({
+        name,
+        value: commandOutput("docker", ["image", "inspect", name, "--format", "{{.Id}}"]),
+      }));
     },
-    {
-      name: "prophet-rs/benchmark-python:1.4.0",
-      value: commandOutput("docker", [
-        "image",
-        "inspect",
-        "prophet-rs/benchmark-python:1.4.0",
-        "--format",
-        "{{.Id}}",
-      ]),
-    },
-  ];
+  );
 
   const manifest: RunManifest = {
     schemaVersion: 1,
@@ -307,8 +328,9 @@ const main = async (): Promise<void> => {
     hostRelease: release(),
     hostArchitecture,
     hostProcessor: cpus()[0]?.model ?? "unavailable",
-    containerPlatform,
-    emulated: platformResolution.emulated,
+    containerPlatform: timing.platform,
+    emulated: timing.emulated,
+    correctnessPlatform: { platform: correctness.platform, emulated: correctness.emulated },
     selectedCases,
     commands,
     inputHashes,
@@ -316,12 +338,6 @@ const main = async (): Promise<void> => {
   };
 
   await writeFile(resolve(runDirectory, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-
-  const runService = (service: string, overrides: NodeJS.ProcessEnv): void =>
-    runCommand("docker", [...compose, "run", "--rm", "--no-deps", service], {
-      ...environment,
-      ...overrides,
-    });
 
   const caseDirectory = resolve(runDirectory, "case-inputs");
   await mkdir(caseDirectory);
@@ -331,12 +347,12 @@ const main = async (): Promise<void> => {
       await writeFile(resolve(caseDirectory, `${index}.json`), JSON.stringify(benchmarkCase));
     }
 
-    runService("prophet-rs-benchmark", { BENCHMARK_STAGE: "correctness" });
-    runService("python-prophet-benchmark", { BENCHMARK_STAGE: "correctness" });
-    runService("benchmark-report", { BENCHMARK_REPORT_MODE: "eligibility" });
-    runService("prophet-rs-benchmark", { BENCHMARK_STAGE: "timing" });
-    runService("python-prophet-benchmark", { BENCHMARK_STAGE: "timing" });
-    runService("benchmark-report", { BENCHMARK_REPORT_MODE: "final" });
+    for (const step of steps) {
+      runCommand("docker", [...compose, ...runArgs, step.service], {
+        ...environment,
+        ...step.environment,
+      });
+    }
   } finally {
     await rm(caseDirectory, { recursive: true, force: true });
   }
