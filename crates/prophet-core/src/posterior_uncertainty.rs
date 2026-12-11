@@ -128,7 +128,7 @@ impl<'a> PosteriorDraws<'a> {
     &self.draw(index)[self.trend_width() + 1..]
   }
 
-  fn validate(&self) -> Result<(), SimulationError> {
+  pub(crate) fn validate(&self) -> Result<(), SimulationError> {
     if self.count == 0
       || self.count > MAX_DRAWS
       || self.count.checked_mul(self.width()) != Some(self.values.len())

@@ -13,6 +13,7 @@ pub use metrics::{HorizonUnit, PerformanceMetrics, performance_metrics};
 
 /// Settings for refitting and assessing the model at historical cutoffs.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CrossValidation {
   pub horizon_ms: i64,
   /// Spacing for generated cutoffs. Defaults to half the horizon, rounded up to a millisecond.
@@ -44,6 +45,7 @@ impl CrossValidation {
 
 /// One historical forecast and its observed target.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CrossValidationRow {
   pub cutoff: i64,
   pub timestamp: i64,

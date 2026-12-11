@@ -264,27 +264,11 @@ fn prepare<'a>(
       changepoints,
       ..
     } => {
-      let training_end = time_origin + time_scale;
       if !scaling.scale.is_finite()
         || scaling.scale <= 0.0
-        || !time_origin.is_finite()
-        || !time_scale.is_finite()
-        || time_scale <= 0.0
-        || !training_end.is_finite()
-        || !parameters.rate.is_finite()
-        || !parameters.offset.is_finite()
-        || parameters.deltas.len() != changepoints.len()
+        || !parameters.is_valid_for(time_origin, time_scale, changepoints)
         || capacities.len() != count
         || floors.is_some_and(|values| values.len() != count)
-        || changepoints.iter().zip(&parameters.deltas).enumerate().any(
-          |(index, (&point, &delta))| {
-            !point.is_finite()
-              || !delta.is_finite()
-              || point < time_origin
-              || point > training_end
-              || (index > 0 && point < changepoints[index - 1])
-          },
-        )
       {
         return Err(SimulationError::InvalidModel);
       }

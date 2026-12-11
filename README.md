@@ -11,3 +11,9 @@ cargo test
 
 Tests check results against Python Prophet 1.4.0 using the reference data in
 `integration/fixtures/prophet-1.4.0`.
+
+## Saving fitted models
+
+Enable the optional `serde` feature to save and load a fitted model. With
+`serde_json`, enable its `float_roundtrip` feature to read fitted floats exactly.
+The versioned format is specific to this crate.

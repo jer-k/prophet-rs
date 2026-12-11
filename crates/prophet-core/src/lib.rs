@@ -41,6 +41,8 @@ pub mod posterior_uncertainty;
 pub mod prophet;
 mod quantile;
 pub mod seasonality;
+#[cfg(feature = "serde")]
+mod serde_float;
 mod simulation_rng;
 pub mod stan;
 mod symmetric_eigen;

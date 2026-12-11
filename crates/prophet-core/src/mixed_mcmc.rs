@@ -55,7 +55,9 @@ impl McmcSettings {
 }
 
 /// Sampler health over every chain. Undefined convergence values are NaN.
+/// With Serde, non-finite convergence values are strings such as `"NaN"` in JSON.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct McmcDiagnostics {
   /// Divergent transitions among the kept draws.
   pub divergences: usize,
@@ -68,10 +70,13 @@ pub struct McmcDiagnostics {
   /// Each chain's adapted step size.
   pub step_sizes: Vec<f64>,
   /// Largest of the bulk and tail R-hat over every saved parameter.
+  #[cfg_attr(feature = "serde", serde(with = "crate::serde_float"))]
   pub max_rhat: f64,
   /// Smallest bulk effective sample size over every saved parameter.
+  #[cfg_attr(feature = "serde", serde(with = "crate::serde_float"))]
   pub min_ess_bulk: f64,
   /// Smallest tail effective sample size over every saved parameter.
+  #[cfg_attr(feature = "serde", serde(with = "crate::serde_float"))]
   pub min_ess_tail: f64,
 }
 

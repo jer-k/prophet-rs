@@ -60,7 +60,7 @@ impl Fit<'_> {
       diagnostics: sampled.diagnostics,
     };
 
-    Ok((Model::Mixed(sampled.mean), Some(posterior)))
+    Ok((sampled.mean.into(), Some(posterior)))
   }
 
   pub(super) fn logistic(
@@ -92,14 +92,14 @@ impl Fit<'_> {
       diagnostics: Some(sampled.diagnostics),
     };
 
-    Ok((Model::Logistic(sampled.mean), Some(posterior)))
+    Ok((sampled.mean.into(), Some(posterior)))
   }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Posterior {
-  count: usize,
-  draws: Vec<f64>,
+  pub(super) count: usize,
+  pub(super) draws: Vec<f64>,
   pub(super) diagnostics: Option<McmcDiagnostics>,
 }
 
@@ -195,7 +195,7 @@ impl Posterior {
   }
 }
 
-fn posterior_trend(trend: SimulationTrend<'_>) -> (PosteriorTrend<'_>, usize) {
+pub(super) fn posterior_trend(trend: SimulationTrend<'_>) -> (PosteriorTrend<'_>, usize) {
   match trend {
     SimulationTrend::Linear { trend, scaling } => (
       PosteriorTrend::Linear {

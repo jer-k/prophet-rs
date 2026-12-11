@@ -1132,11 +1132,15 @@ fn conditional_predictions_match_fixed_coefficient_fixtures() {
     .unwrap();
 
     let coefficients = numbers(&case["coefficients"]);
-    // The fixture specifies known coefficients, which the public API cannot load.
-    let Model::Mixed(point) = &mut model.model else {
-      panic!("expected a flat model");
-    };
-    point.coefficients = coefficients;
+    // The fixture specifies known coefficients, which the public API cannot set.
+    assert!(matches!(
+      &model.model.trend,
+      Trend::Mixed {
+        trend: MixedTrendModel::Flat { .. },
+        ..
+      }
+    ));
+    model.model.coefficients = coefficients;
     let forecast = model.predict(&rows).unwrap();
     let absolute = case["tolerance"]["absolute"].as_f64().unwrap();
     let relative = case["tolerance"]["relative"].as_f64().unwrap();

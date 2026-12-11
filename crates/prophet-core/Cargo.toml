@@ -8,8 +8,12 @@ keywords = ["forecasting", "prophet", "time-series"]
 license = "MIT AND BSD-3-Clause AND Apache-2.0 AND MPL-2.0"
 repository = "https://github.com/jer-k/effect-prophet"
 
+[features]
+serde = ["dep:serde"]
+
 [dependencies]
 nalgebra = { version = "=0.34.1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
 serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }

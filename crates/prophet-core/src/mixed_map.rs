@@ -19,6 +19,7 @@ const CONSTANT_TARGET_NOISE_SCALE: f64 = 1e-9;
 
 /// Resolved mode for one numerical feature column.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ComponentMode {
   /// The coefficient contributes directly in scaled target units.
   Additive,

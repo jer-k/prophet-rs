@@ -1,5 +1,6 @@
 /// Supported Prophet target-scaling policies for nonlogistic models.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ScalingMode {
   /// Divide targets by their largest absolute value without centering.
   AbsMax,

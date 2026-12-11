@@ -30,6 +30,25 @@ pub struct LogisticParameters {
   pub deltas: Vec<f64>,
 }
 
+impl LogisticParameters {
+  pub(crate) fn is_valid_for(&self, origin: f64, scale: f64, changepoints: &[f64]) -> bool {
+    let end = origin + scale;
+
+    origin.is_finite()
+      && scale.is_finite()
+      && scale > 0.0
+      && end.is_finite()
+      && self.rate.is_finite()
+      && self.offset.is_finite()
+      && self.deltas.len() == changepoints.len()
+      && self.deltas.iter().all(|delta| delta.is_finite())
+      && changepoints
+        .iter()
+        .all(|&point| (origin..=end).contains(&point))
+      && changepoints.windows(2).all(|pair| pair[0] <= pair[1])
+  }
+}
+
 /// Complete fitted logistic MAP state returned by the pure Rust kernel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogisticMapModel {

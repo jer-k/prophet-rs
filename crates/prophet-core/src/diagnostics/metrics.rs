@@ -11,17 +11,28 @@ pub enum HorizonUnit {
 
 /// The scores at a horizon, or at the right edge of a rolling window.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PerformanceMetrics {
   /// Elapsed milliseconds or the difference in calendar month numbers, according to the unit.
   pub horizon: i64,
+  #[cfg_attr(feature = "serde", serde(with = "crate::serde_float"))]
   pub mse: f64,
+  #[cfg_attr(feature = "serde", serde(with = "crate::serde_float"))]
   pub rmse: f64,
+  #[cfg_attr(feature = "serde", serde(with = "crate::serde_float"))]
   pub mae: f64,
   /// Absent if any actual in the input has magnitude less than `1e-8`.
+  #[cfg_attr(
+    feature = "serde",
+    serde(default, with = "crate::serde_float::optional")
+  )]
   pub mape: Option<f64>,
   /// Zero actuals contribute infinity when the prediction is nonzero, and NaN when it is zero.
   /// A window containing a NaN contribution has NaN MDAPE, as in Python Prophet.
+  /// With Serde, non-finite metrics are strings such as `"NaN"` and `"Infinity"` in JSON.
+  #[cfg_attr(feature = "serde", serde(with = "crate::serde_float"))]
   pub mdape: f64,
+  #[cfg_attr(feature = "serde", serde(with = "crate::serde_float"))]
   pub smape: f64,
   /// Absent if any input row lacks prediction bounds.
   pub coverage: Option<f64>,

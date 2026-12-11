@@ -11,7 +11,9 @@ use crate::additional_features::{
 };
 use crate::calendar::DAY_MS;
 use crate::fourier::{FourierError, checked_element_count};
-use crate::logistic_map::{LogisticMapModel, fit_logistic_map, predict_logistic_map};
+use crate::logistic_map::{
+  LogisticMapModel, LogisticParameters, fit_logistic_map, predict_logistic_map,
+};
 use crate::map_uncertainty::{
   PredictiveIntervals, SimulationError, SimulationOptions, SimulationRows, SimulationTrend,
   TrendDamping, simulate_intervals,
@@ -30,9 +32,13 @@ use crate::piecewise_map::{
 use crate::seasonality::SeasonalitySpec;
 use crate::stan::linear_optimizer::LinearOptimizerOptions;
 pub use crate::target_scaling::ScalingMode;
-use crate::target_scaling::{LogisticFloorPolicy, TargetScalingError, resolve_logistic_scaling};
+use crate::target_scaling::{
+  LogisticFloorPolicy, LogisticScaling, TargetScaling, TargetScalingError, resolve_logistic_scaling,
+};
 
 mod posterior;
+#[cfg(feature = "serde")]
+mod saved;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +51,7 @@ const FIXED_COLUMNS: usize = 4;
 
 /// Trend shape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Growth {
   Linear,
   Flat,
@@ -53,6 +60,7 @@ pub enum Growth {
 
 /// How a built-in seasonality is chosen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BuiltIn {
   /// Prophet decides from the history's length and spacing.
   Auto,
@@ -65,6 +73,7 @@ pub enum BuiltIn {
 
 /// A custom repeating pattern. `None` takes the model's default.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Seasonality {
   pub name: String,
   pub period_days: f64,
@@ -77,6 +86,7 @@ pub struct Seasonality {
 
 /// A holiday or event, with any time on each of its days.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Holiday {
   pub name: String,
   pub dates: Vec<i64>,
@@ -102,6 +112,7 @@ impl Holiday {
 
 /// Whether a regressor is centered and scaled before fitting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Standardize {
   /// Standardize unless the values are constant or only zeros and ones.
   Auto,
@@ -112,6 +123,7 @@ pub enum Standardize {
 
 /// An extra numeric input. `None` takes the model's default.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Regressor {
   pub name: String,
   pub prior_scale: Option<f64>,
@@ -132,6 +144,7 @@ impl Regressor {
 
 /// Where the trend may bend.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Changepoints {
   /// Up to `count` points spread over the first `range` of the history.
   Automatic { count: usize, range: f64 },
@@ -376,6 +389,7 @@ impl std::error::Error for Error {}
 
 /// Full Bayesian fitting settings, like Python Prophet's `mcmc_samples`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Sampling {
   /// At least two. Each chain keeps `samples / 2` draws, rounded down.
   pub samples: usize,
@@ -401,6 +415,7 @@ impl Sampling {
 
 /// Model configuration, starting from Python Prophet's defaults.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Prophet {
   pub growth: Growth,
   /// Optional days for the future trend's distance from its last fitted value to halve.
@@ -536,7 +551,7 @@ impl Prophet {
             LinearOptimizerOptions::default(),
             self.scaling,
           )
-          .map(|model| (Model::Logistic(model), None))
+          .map(|model| (model.into(), None))
           .map_err(Error::Fit)
         };
 
@@ -581,7 +596,7 @@ impl Prophet {
           )
           .map_err(Error::Fit)?;
 
-          (Model::Mixed(model), None)
+          (model.into(), None)
         }
       }
     };
@@ -1098,6 +1113,29 @@ fn as_numbers(timestamps: &[i64]) -> Vec<f64> {
 }
 
 /// A fitted model, ready to forecast.
+///
+/// With the `serde` feature, save and load this model using Serde. The versioned
+/// snapshot keeps prediction state and sampler diagnostics. Optimizer summaries and
+/// training rows are omitted. [`Self::diagnostics`] returns the original sampler
+/// diagnostics, or `None` if no sampler ran.
+///
+/// When using JSON, enable serde_json's `float_roundtrip` feature for exact predictions.
+#[cfg_attr(
+  feature = "serde",
+  doc = r#"
+
+```
+use prophet_core::prophet::{FittedProphet, Prophet, Rows};
+
+let model = Prophet::default().fit(&Rows::new(&[0, 86_400_000]), &[4.0, 4.0])?;
+let json = serde_json::to_string(&model)?;
+let loaded: FittedProphet = serde_json::from_str(&json)?;
+let future = Rows::new(&[172_800_000]);
+assert_eq!(loaded.predict(&future)?, model.predict(&future)?);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+"#
+)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct FittedProphet {
   model: Model,
@@ -1108,9 +1146,93 @@ pub struct FittedProphet {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Model {
-  Mixed(MixedMapModel),
-  Logistic(LogisticMapModel),
+struct Model {
+  trend: Trend,
+  coefficients: Vec<f64>,
+  additional_coefficients: Vec<f64>,
+  noise_scale: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Trend {
+  Mixed {
+    trend: MixedTrendModel,
+    scaling: TargetScaling,
+  },
+  Logistic {
+    scaling: LogisticScaling,
+    parameters: LogisticParameters,
+    time_origin: f64,
+    time_scale: f64,
+    changepoints: Vec<f64>,
+  },
+}
+
+impl From<MixedMapModel> for Model {
+  fn from(model: MixedMapModel) -> Self {
+    Self {
+      trend: Trend::Mixed {
+        trend: model.trend,
+        scaling: model.target_scaling,
+      },
+      coefficients: model.coefficients,
+      additional_coefficients: model.additional_coefficients,
+      noise_scale: model.noise_scale,
+    }
+  }
+}
+
+impl From<LogisticMapModel> for Model {
+  fn from(model: LogisticMapModel) -> Self {
+    Self {
+      trend: Trend::Logistic {
+        scaling: model.scaling,
+        parameters: model.parameters,
+        time_origin: model.time_origin,
+        time_scale: model.time_scale,
+        changepoints: model.changepoint_timestamps,
+      },
+      coefficients: model.coefficients,
+      additional_coefficients: model.additional_coefficients,
+      noise_scale: model.noise_scale,
+    }
+  }
+}
+
+impl Trend {
+  fn simulation<'a>(
+    &'a self,
+    capacities: &'a [f64],
+    floors: Option<&'a [f64]>,
+  ) -> SimulationTrend<'a> {
+    match self {
+      Self::Mixed { trend, scaling } => match trend {
+        MixedTrendModel::Linear(trend) => SimulationTrend::Linear {
+          trend,
+          scaling: *scaling,
+        },
+        MixedTrendModel::Flat { level } => SimulationTrend::Flat {
+          level: *level,
+          scaling: *scaling,
+        },
+      },
+      Self::Logistic {
+        scaling,
+        parameters,
+        time_origin,
+        time_scale,
+        changepoints,
+      } => SimulationTrend::Logistic {
+        scaling: *scaling,
+        parameters,
+        time_origin: *time_origin,
+        time_scale: *time_scale,
+        changepoints,
+        capacities,
+        floors,
+      },
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1141,6 +1263,7 @@ struct Prediction<'a> {
 
 /// One forecast value per row, in row order.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Forecast {
   /// The forecast.
   pub yhat: Vec<f64>,
@@ -1155,6 +1278,7 @@ pub struct Forecast {
 
 /// One named part of a forecast, additive or multiplicative as configured.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Component {
   pub name: String,
   pub values: Vec<f64>,
@@ -1162,6 +1286,7 @@ pub struct Component {
 
 /// How uncertainty is simulated.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IntervalOptions {
   pub samples: usize,
   /// Share of simulated outcomes the interval covers, between zero and one.
@@ -1181,6 +1306,7 @@ impl Default for IntervalOptions {
 
 /// Lower and upper bounds per row, in row order.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Intervals {
   pub yhat_lower: Vec<f64>,
   pub yhat_upper: Vec<f64>,
@@ -1196,6 +1322,7 @@ pub struct Intervals {
 
 /// Lower and upper bounds for a named component, in row order.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ComponentInterval {
   pub name: String,
   pub lower: Vec<f64>,
@@ -1272,13 +1399,13 @@ impl FittedProphet {
     matrix: FeatureMatrixView<'_>,
     masks: SeasonalityMaskView<'_>,
   ) -> Result<Prediction<'a>, Error> {
-    let (mut forecast, trend, noise_scale) = match &self.model {
-      Model::Mixed(model) => {
-        let scaling = model.target_scaling;
+    let model = &self.model;
+    let (mut forecast, trend) = match &model.trend {
+      Trend::Mixed { trend, scaling } => {
         let batch = predict_mixed_map(
           timestamps,
-          scaling,
-          &model.trend,
+          *scaling,
+          trend,
           model.noise_scale,
           &self.layout.seasonalities,
           &model.coefficients,
@@ -1289,23 +1416,20 @@ impl FittedProphet {
           &self.layout.modes,
         )
         .map_err(Error::Predict)?;
-        let trend = match &model.trend {
-          MixedTrendModel::Linear(trend) => SimulationTrend::Linear { trend, scaling },
-          MixedTrendModel::Flat { level } => SimulationTrend::Flat {
-            level: *level,
-            scaling,
-          },
-        };
-
         (
           self.unpack_forecast(batch.values()),
-          trend,
-          model.noise_scale,
+          model.trend.simulation(&[], None),
         )
       }
-      Model::Logistic(model) => {
+      Trend::Logistic {
+        scaling,
+        parameters,
+        time_origin,
+        time_scale,
+        changepoints,
+      } => {
         let bounds = rows.logistic_bounds(None)?;
-        let compatible = match (model.scaling.floor_policy, bounds.floor) {
+        let compatible = match (scaling.floor_policy, bounds.floor) {
           (LogisticFloorPolicy::Implicit(floor), None) => {
             bounds.capacity.iter().all(|&capacity| capacity > floor)
           }
@@ -1326,11 +1450,11 @@ impl FittedProphet {
           timestamps,
           bounds.capacity,
           bounds.floor,
-          model.scaling,
-          &model.parameters,
-          model.time_origin,
-          model.time_scale,
-          &model.changepoint_timestamps,
+          *scaling,
+          parameters,
+          *time_origin,
+          *time_scale,
+          changepoints,
           model.noise_scale,
           &self.layout.seasonalities,
           &model.coefficients,
@@ -1341,20 +1465,9 @@ impl FittedProphet {
           &self.layout.modes,
         )
         .map_err(Error::Predict)?;
-        let trend = SimulationTrend::Logistic {
-          parameters: &model.parameters,
-          scaling: model.scaling,
-          capacities: bounds.capacity,
-          floors: bounds.floor,
-          time_origin: model.time_origin,
-          time_scale: model.time_scale,
-          changepoints: &model.changepoint_timestamps,
-        };
-
         (
           self.unpack_forecast(batch.values()),
-          trend,
-          model.noise_scale,
+          model.trend.simulation(bounds.capacity, bounds.floor),
         )
       }
     };
@@ -1396,7 +1509,7 @@ impl FittedProphet {
     Ok(Prediction {
       forecast,
       trend,
-      noise_scale,
+      noise_scale: model.noise_scale,
       decay,
     })
   }
