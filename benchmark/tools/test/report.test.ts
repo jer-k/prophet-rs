@@ -556,6 +556,56 @@ describe("benchmark reporting", () => {
     expect(decoded.correctness[0]?.evaluation?.metricParity?.[0]?.points[0]?.scores).toEqual(scores);
   });
 
+  it.each(["missing", "duplicate", "wrong sample count", "wrong implementation"])(
+    "rejects %s final timing evidence and suppresses both implementations' timings",
+    async (variant) => {
+      const [cases, manifest, rust, python] = await Promise.all([
+        Effect.runPromise(parseBenchmarkCases([caseInput])),
+        Effect.runPromise(parseRunManifest(manifestInput)),
+        Effect.runPromise(parseImplementationResult(makeResultInput("prophet-rs", 10))),
+        Effect.runPromise(parseImplementationResult(makeResultInput("python-prophet", 100))),
+      ]);
+      const [measurement] = python.measurements;
+      if (measurement === undefined) throw new Error("Missing test measurement");
+      const measurements = {
+        missing: [],
+        duplicate: [measurement, measurement],
+        "wrong sample count": [{ ...measurement, samplesNanoseconds: [100] }],
+        "wrong implementation": [{ ...measurement, implementation: rust.implementation }],
+      }[variant] ?? [];
+      const report = buildBenchmarkReport(
+        manifest, cases, rust, { ...python, measurements }, new Set(["fixed-v1"]),
+      );
+
+      expect(report.correctness[0]).toMatchObject({ status: "failed", note: expect.stringContaining("timing") });
+      expect(report.timings).toEqual([]);
+    },
+  );
+
+  it("rejects evaluation row counts that disagree with the claimed assessment rows", async () => {
+    const evaluationCase = evaluationCases.find((item) => item.id === "evaluation-linear-point");
+    if (evaluationCase === undefined) throw new Error("Missing evaluation case");
+    const { id: caseId } = evaluationCase;
+    const evaluation = { cutoffs: [0], trainingRows: 20, assessmentRows: 14, rows: [], mae: 0 };
+    const input = (implementation: "prophet-rs" | "python-prophet") => ({
+      ...makeResultInput(implementation, 10),
+      correctness: [{ ...correctness, caseId, evaluation }],
+    });
+    const [cases, manifest, rust, python] = await Promise.all([
+      Effect.runPromise(parseBenchmarkCases([{ ...evaluationCase, independentRuns: 1 }])),
+      Effect.runPromise(parseRunManifest({ ...manifestInput, selectedCases: [caseId] })),
+      Effect.runPromise(parseImplementationResult(input("prophet-rs"))),
+      Effect.runPromise(parseImplementationResult(input("python-prophet"))),
+    ]);
+    const report = buildBenchmarkReport(
+      manifest, cases, rust, python, new Set([evaluationCase.workload.comparison.evidenceId]),
+    );
+
+    expect(report.correctness[0]).toMatchObject({
+      caseId, status: "failed", note: "Evaluation cutoff, fold or row dimensions differ.",
+    });
+  });
+
   it("reports accepted absolute timings and native provenance without rankings", async () => {
     const [cases, manifest, rustResult, pythonResult] = await Promise.all([
       Effect.runPromise(parseBenchmarkCases([caseInput])),
@@ -701,7 +751,7 @@ describe("benchmark reporting", () => {
 
     const [cases, manifest] = await Promise.all([
       Effect.runPromise(
-        parseBenchmarkCases([{ ...selected, independentRuns: 1, measuredIterations: 3 }]),
+        parseBenchmarkCases([{ ...selected, phases: ["warm-uncertainty"], independentRuns: 1, measuredIterations: 3 }]),
       ),
       Effect.runPromise(parseRunManifest(manifestInput)),
     ]);
@@ -823,7 +873,9 @@ describe("benchmark reporting", () => {
     }
 
     const [cases, manifest] = await Promise.all([
-      Effect.runPromise(parseBenchmarkCases([{ ...selected, independentRuns: 1 }])),
+      Effect.runPromise(parseBenchmarkCases([{
+          ...selected, phases: ["warm-fit", "warm-uncertainty"], independentRuns: 1, measuredIterations: 3,
+        }])),
       Effect.runPromise(parseRunManifest(manifestInput)),
     ]);
 
@@ -866,15 +918,13 @@ describe("benchmark reporting", () => {
           uncertainty: overrides.checks ?? checks,
         },
       ],
-      measurements: [
-        {
+      measurements: ["warm-fit", "warm-uncertainty"].map((phase) => ({
           ...makeResultInput(implementation, 100).measurements[0],
           caseId: selected.id,
-          phase: "warm-fit",
+          phase,
           comparison: "equivalent-posterior",
           evidenceId: selected.workload.comparison.evidenceId,
-        },
-      ],
+      })),
     });
 
     const reportWith = async (python: Parameters<typeof inputFor>[1]) =>
@@ -895,7 +945,7 @@ describe("benchmark reporting", () => {
       investigations: [],
     });
     expect(accepted.correctness[0]?.note).toContain("600-draw posterior agreement");
-    expect(accepted.timings).toHaveLength(2);
+    expect(accepted.timings).toHaveLength(4);
 
     const apart = await reportWith({ value: 3.2 });
 
@@ -974,7 +1024,9 @@ describe("benchmark reporting", () => {
               ...selected.workload,
               anomalies: { expected: [new Date(outlier).toISOString()] },
             },
+            phases: ["warm-anomalies", "warm-uncertainty"],
             independentRuns: 1,
+            measuredIterations: 3,
           },
         ]),
       ),
@@ -1032,15 +1084,13 @@ describe("benchmark reporting", () => {
       return {
         ...makeResultInput(implementation, 100),
         correctness: [anomalies === undefined ? projection : { ...projection, anomalies }],
-        measurements: [
-          {
-            ...makeResultInput(implementation, 100).measurements[0],
-            caseId: selected.id,
-            phase: "warm-anomalies",
-            comparison: "scalar-process-different-public-work",
-            evidenceId: selected.workload.comparison.evidenceId,
-          },
-        ],
+        measurements: ["warm-anomalies", "warm-uncertainty"].map((phase) => ({
+          ...makeResultInput(implementation, 100).measurements[0],
+          caseId: selected.id,
+          phase,
+          comparison: "scalar-process-different-public-work",
+          evidenceId: selected.workload.comparison.evidenceId,
+        })),
       };
     };
 
@@ -1075,6 +1125,8 @@ describe("benchmark reporting", () => {
     expect(accepted.timings.map((timing) => timing.phase)).toEqual([
       "warm-anomalies",
       "warm-anomalies",
+      "warm-uncertainty",
+      "warm-uncertainty",
     ]);
 
     // Row 2 sits between the two libraries' upper bounds, so only prophet-rs flags it.

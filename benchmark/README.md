@@ -51,8 +51,10 @@ Each run freezes **only selected cases**, including configuration, gates and inp
 Before starting workers, the harness writes a temporary JSON file for each case. Both adapters
 read the same file for each fresh process, including cold and restored measurements.
 Both adapters pass independent correctness checks and the cross-language eligibility gate
-before timing. Failed cases stay visible with no accepted timing. Incomplete infrastructure
-attempts stay local and cannot be retained as complete evidence.
+before timing. The final report requires one valid measurement per implementation, case, independent
+run and declared phase, with the declared sample count. Missing, duplicate or invalid timing
+evidence fails the case and suppresses all its timings. Incomplete infrastructure attempts stay
+local and cannot be retained as complete evidence.
 
 ```text
 results/runs/<run-id>/
@@ -113,10 +115,9 @@ npm run benchmark:results
 ```
 
 Review correctness, failures, input/configuration identities, environment, git state and raw
-samples before retention. The tool checks selected-case completeness, input hashes and that
-exact shared input bytes are committed in HEAD. It refuses existing destinations and does not
-copy arbitrary local files. Failed cases may be retained deliberately; retention is not a pass
-stamp. Naming an emulated or dirty snapshot does not make it a native/clean release baseline.
+samples before retention. The tool checks selected-case completeness, each eligible case's full
+timing matrix, input hashes and the exact shared input bytes committed in HEAD. It refuses existing
+destinations. Cases rejected by the correctness gate may still be retained with their failure evidence. Naming an emulated or dirty snapshot does not make it a native/clean release baseline.
 `benchmark:baseline` is an alias for the retention command; baseline pointers change only with
 `--baseline`. Local comparisons are never included in the checked-in results overview.
 
@@ -253,9 +254,13 @@ benchmark images: prophet-rs via the Rust adapter and Python via the benchmark a
 `configure_model`, `fit_model` and `forecast_projection`, so a case means the same thing here as
 in a benchmark. Each Rust case runs in a fresh process so a timeout or crash leaves subsequent
 cases available. Both adapters use the deadline specified by `DIFFERENTIAL_CASE_TIMEOUT_SECONDS`
-(300 seconds by default).
+(300 seconds by default). Python checks the absolute deadline before accepting an outcome and
+cleans up the case process group after every worker exit. A CmdStan signal or unusable optimizer
+CSV is a worker failure. Signal handling runs before Prophet can retry with Newton.
 
-Each case is judged by `tools/differential.ts`. Forecast, trend, additive and component
+The judge requires exactly one outcome per requested case from each implementation. A fitted
+outcome must include the requested forecast rows and timestamps in order. Incomplete fits are
+worker failures. Forecast, trend, additive and component
 differences are divided by the training target's span, because generated targets range from
 0.01 to 10⁶ and offsets far from zero would hide real differences under a value-relative
 tolerance. When forecasts differ by more than 10⁻³ of the span, the fitted noise scales decide.
@@ -272,18 +277,16 @@ trend and components.
 | `neither-fits`     | Both noise scales exceed the span, so neither fit resolves the data      | no             |
 | `mismatch`         | They differ, and prophet-rs's noise scale is larger: prophet-rs fits worse       | yes            |
 | `oracle-sensitive` | They differ, but the perturbed CmdStan oracle spreads over prophet-rs's fit  | no, listed     |
-| `incomparable`     | Both fitted, but rows, component names or modes differ                   | yes            |
+| `incomparable`     | Both fitted, but their component names or modes differ                   | yes            |
 | `prophet-rs-failed`    | Python fitted; prophet-rs failed with a fitting/prediction error or a defect | yes            |
 | `prophet-rs-rejected`  | Python fitted; prophet-rs rejected the input as invalid                      | no, listed     |
 | `python-failed`    | prophet-rs fitted; Python failed                                             | no, listed     |
-| `worker-failed`    | A worker crashed, reported a signaled optimizer, or exceeded its deadline | yes            |
+| `worker-failed`    | A worker crashed, exceeded its deadline or returned invalid evidence     | yes            |
 | `both-failed`      | Neither fitted                                                           | no             |
 
 If a worker exits without identifying the model stage, the report records its stage as
-`unknown`. Worker failures and deadlines take precedence over model failures. The Python
-coordinator enforces the deadline outside the case process and kills and reaps the case's process
-group on timeout, including CmdStan. A signal that terminates CmdStan during fitting is reported as
-a worker failure at the fit stage.
+`unknown`. Worker failures and deadlines take precedence over model failures. A signal that
+terminates CmdStan during fitting is recorded at the fit stage.
 
 Fit objectives are not compared. On near-noiseless data they are dominated by `log σ` and move by
 hundreds while forecasts agree to 10⁻¹², and the two libraries' objective constants differ for
@@ -330,8 +333,10 @@ perturbed Python outcomes, `report.json`, `report.md`, and one file per parity f
 `mismatches/` and per oracle-sensitive case under `oracle-sensitive/`, each with the complete input,
 both outcomes and the perturbed oracle outcomes. The weekly
 [Differential workflow](../.github/workflows/differential.yml) runs 200 cases on a new root seed,
-writes `report.md` to the job summary and uploads the run directory. Parity failures never fail
-the job. The report records each case seed for direct replay.
+writes `report.md` to the job summary and uploads the run directory. Any `worker-failed` verdict
+makes the command exit non-zero after writing the evidence. Numerical parity disagreements are
+reported with a successful exit when infrastructure checks pass. The report records each case seed
+for direct replay.
 
 ## Tests
 
@@ -344,8 +349,8 @@ These tests require no Docker or Python. Normal package tests remain Python-free
 
 ### Python input-adapter regressions
 
-After building the pinned Python image, run its real pandas/Prophet conversion and constant
-fit/predict/JSON lifecycle checks:
+After building the pinned Python image, run its pandas/Prophet conversion, model lifecycle and
+worker failure regressions:
 
 ```sh
 docker run --rm --network none --read-only --tmpfs /tmp \

@@ -3,14 +3,12 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import logging
 import math
 import multiprocessing
 import os
 import runpy
-import signal
 import sys
 import time
 from collections.abc import Iterator
@@ -21,7 +19,6 @@ from tempfile import TemporaryFile
 from typing import Any, TextIO
 
 import numpy as np
-from cmdstanpy.model import CmdStanModel
 import prophet.models
 
 ADAPTERS = Path(__file__).resolve().parent
@@ -41,34 +38,10 @@ class CaseTimeout(Exception):
     """Raised when one case exceeds its wall-clock budget."""
 
 
-class WorkerFailure(Exception):
-    """A case worker or its optimizer did not exit normally."""
-
-
-def adopt_orphans() -> None:
-    """Let the Linux parent reap CmdStan if its case worker is killed."""
-
-    pr_set_child_subreaper = 36
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
-
-
-def kill_case_group(group: int) -> None:
-    try:
-        os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
-def reap_case_group(group: int) -> None:
-    # After the worker is reaped, any remaining children in its group belong to this parent.
-    while True:
-        try:
-            os.waitpid(-group, 0)
-        except ChildProcessError:
-            return
+WorkerFailure = adapter["WorkerFailure"]
+adopt_orphans = adapter["adopt_orphans"]
+kill_case_group = adapter["kill_case_group"]
+reap_case_group = adapter["reap_case_group"]
 
 
 def failure(stage: str, error: BaseException) -> dict[str, Any]:
@@ -149,18 +122,6 @@ def case_worker(differential_case: dict[str, Any], output: TextIO) -> None:
 
     os.setpgid(0, 0)
 
-    # CmdStanPy's optimize() flattens all nonzero exit codes into RuntimeError,
-    # which would also let Prophet retry a signaled L-BFGS run with Newton.
-    original = CmdStanModel._run_cmdstan
-
-    def run_cmdstan(self: CmdStanModel, runset: Any, idx: int, *args: Any, **kwargs: Any) -> None:
-        original(self, runset, idx, *args, **kwargs)
-        returncode = runset._retcode(idx)
-        if returncode < 0:
-            raise WorkerFailure(f"CmdStan terminated by signal {-returncode}")
-
-    CmdStanModel._run_cmdstan = run_cmdstan
-
     outcome = run_case(differential_case)
     try:
         encoded = json.dumps(outcome, allow_nan=False)
@@ -174,19 +135,19 @@ def timed_line(differential_case: dict[str, Any], fields: dict[str, Any]) -> tup
     """Enforce a wall-clock deadline from outside the fitting process."""
 
     started = time.perf_counter()
+    deadline = started + CASE_TIMEOUT_SECONDS
     with TemporaryFile(mode="w+", encoding="utf-8") as output:
         worker = multiprocessing.get_context("fork").Process(
             target=case_worker, args=(differential_case, output))
         worker.start()
         group = worker.pid
-        completed = False
         try:
             # Set the group from both sides so it exists even if the deadline expires
             # before the child reaches its first instruction.
             os.setpgid(group, group)
-            remaining = max(0, CASE_TIMEOUT_SECONDS - (time.perf_counter() - started))
-            completed = bool(wait([worker.sentinel], timeout=remaining))
-            if not completed:
+            remaining = max(0, deadline - time.perf_counter())
+            ready = wait([worker.sentinel], timeout=remaining)
+            if not ready or time.perf_counter() >= deadline:
                 outcome = failure("unknown", CaseTimeout(f"Case exceeded {CASE_TIMEOUT_SECONDS} seconds"))
             else:
                 worker.join()
@@ -199,10 +160,9 @@ def timed_line(differential_case: dict[str, Any], fields: dict[str, Any]) -> tup
                     except ValueError:
                         outcome = failure("unknown", WorkerFailure("Case worker returned no valid outcome"))
         finally:
-            if not completed or worker.exitcode != 0:
-                kill_case_group(group)
-                worker.join()
-                reap_case_group(group)
+            kill_case_group(group)
+            worker.join()
+            reap_case_group(group)
             worker.close()
 
     seconds = time.perf_counter() - started

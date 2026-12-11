@@ -19,8 +19,9 @@ Local checks cover finite outputs, row identity, component reconstruction
 `value = trend * (1 + multiplicative) + additive`, conditional zeros, event activations,
 regressor transforms/coefficients, model kind, changepoints, scaling and noise where applicable.
 Public JSON round trips and fresh-process restoration must retain predictions. The cross-language
-report applies the exact declared per-quantity gates before admitting samples. There is no
-second harness or permissive fallback gate.
+report applies the declared per-quantity gates before admitting samples. Python treats CmdStan
+signals and missing or malformed optimizer CSV as worker failures. A signal aborts the fit before
+Prophet's Newton fallback.
 
 Linear and logistic cases gate fitted outputs. Normalized noise differences remain subject to
 the declared investigation threshold. The documented Rust API does not expose MAP
@@ -120,12 +121,14 @@ builds the cutoff plan once, including cold evaluation. Both cross-validation AP
 training prefix using its own target scale. Python's timing also includes the full-history fit
 required by its public API. Python uses vectorized
 intervals and Rust uses scalar intervals. The gate checks fold, row and actual identities,
-point agreement, and finite, ordered interval bounds.
+point agreement, and finite, ordered interval bounds. Each implementation's projection must
+contain the full declared number of assessment rows.
 
 `evaluation-metrics` and `evaluation-metrics-monthly` time built-in metrics on precomputed CV
 rows. Python requests MAE, RMSE, SMAPE and MAPE. Rust's public metric operation also calculates
 MSE and MDAPE. Every metric-timing case must supply metric parity evidence in each
-independent correctness run. The report sends Python's rows to Rust in the order Python's
+independent correctness run, with at least one scored point in each horizon unit. The report
+sends Python's rows to Rust in the order Python's
 horizon sort produced and compares MAE, RMSE, SMAPE, MDAPE and MAPE exactly for both elapsed
 and calendar-month horizons. Both libraries omit MAPE if any absolute actual is below `1e-8`.
 The verifier compares non-finite scores by their explicit JSON string values `"NaN"`,
@@ -137,9 +140,13 @@ The Rust adapter measures the documented public API from a locked release build.
 Rust uses `std::time::Instant` and Python uses `perf_counter_ns`. Fresh-process timings include
 process startup, reading and parsing the case and dataset files, and protocol output. Each
 independent run has its own process. Both adapters read the same single-case declaration file,
-which the harness writes before starting the workers.
+which the harness writes before starting the workers. Fresh timing requires a complete success
+acknowledgement. Fresh restoration and uncertainty replay require valid protocol evidence.
+The Python coordinator terminates and reaps the case process group on worker exit or timeout.
 
-Raw repetitions retain independent-run identities. Reports aggregate medians, p90, extrema and
+Final reporting and retention require one valid measurement with the declared number of samples
+for each eligible implementation, case, independent run and phase. Raw repetitions retain
+independent-run identities. Reports aggregate medians, p90, extrema and
 counts; small samples do not establish stable tails. Absolute timings are descriptive, with no
 cross-language rankings or thresholds.
 

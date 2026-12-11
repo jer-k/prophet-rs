@@ -263,7 +263,7 @@ pub fn metric_parity(request: MetricRequest) -> Result<Option<String>> {
       })
       .collect();
     let scores = performance_metrics(&rows, window, unit)?;
-    if scores.len() != evidence.points.len() {
+    if scores.is_empty() || scores.len() != evidence.points.len() {
       return Ok(Some(format!(
         "prophet-rs {} metric horizon count differs from Python",
         evidence.horizon
@@ -394,6 +394,24 @@ mod tests {
         .unwrap()
         .contains("mdape at horizon")
     );
+  }
+
+  #[test]
+  fn rejects_metric_parity_without_scored_points() {
+    let metrics = ["mae", "rmse", "smape", "mdape"];
+    let request = serde_json::from_value(json!({
+      "aggregation": "overall",
+      "evaluation": {
+        "rows": [],
+        "metricParity": [
+          { "horizon": "duration", "order": [], "metrics": metrics, "points": [] },
+          { "horizon": "calendar-month", "order": [], "metrics": metrics, "points": [] },
+        ],
+      },
+    }))
+    .unwrap();
+
+    assert!(metric_parity(request).unwrap().is_some());
   }
 
   #[test]

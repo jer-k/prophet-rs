@@ -530,6 +530,100 @@ class PythonCountryReferenceTest(unittest.TestCase):
         self.assertIn(adapter["PROTOCOL_PREFIX"], child.stdout)
 
 
+class PythonBenchmarkWorkerTest(unittest.TestCase):
+    def test_signal_in_timing_and_cold_fit_cannot_fall_back_to_newton(self):
+        case = next(case for case in adapter["load_cases"]()
+                    if case["id"] == "map-seasonal-breaks-irregular-medium")
+        setup = """
+from cmdstanpy.model import RunSet
+original = RunSet.cmd
+def cmd(self, idx):
+    arguments = original(self, idx)
+    if 'algorithm=lbfgs' in arguments:
+        return ['/bin/sh', '-c', 'kill -KILL $$']
+    return arguments
+RunSet.cmd = cmd
+"""
+        with TemporaryDirectory() as directory:
+            case_path = Path(directory) / "case.json"
+            case_path.write_text(json.dumps({**case, "phases": ["warm-fit"],
+                                             "warmupIterations": 0, "measuredIterations": 1}))
+            for arguments in (["--worker", str(case_path), "0", "timing"], ["--cold", str(case_path)]):
+                with self.subTest(mode=arguments[0]):
+                    child = subprocess.run(
+                        [sys.executable, "-c", setup + "\nimport runpy; runpy.run_path("
+                         + repr(str(adapter["ADAPTER_PATH"])) + ", run_name='__main__')", *arguments],
+                        env={**os.environ, "PYTHONPATH": str(adapter["ADAPTER_PATH"].parent)},
+                        text=True, capture_output=True, timeout=20, check=False,
+                    )
+                    self.assertNotEqual(child.returncode, 0, child.stdout)
+                    self.assertIn("CmdStan terminated by signal", child.stderr)
+                    self.assertNotIn(adapter["PROTOCOL_PREFIX"], child.stdout)
+
+    def test_cold_timing_and_restoration_reject_incomplete_acknowledgement(self):
+        case = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
+        case = {**case, "measuredIterations": 1}
+        dataset = adapter["load_dataset"](case)
+        worker = adapter["process_samples"].__globals__
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "worker.py"
+            original = worker["ADAPTER_PATH"]
+            worker["ADAPTER_PATH"] = path
+            try:
+                for payload in ('{', '{}', '{"status":"failed"}'):
+                    path.write_text(f"print({(adapter['PROTOCOL_PREFIX'] + payload)!r})\n")
+                    with self.subTest(payload=payload):
+                        with self.assertRaises(adapter["WorkerFailure"]):
+                            adapter["process_samples"](case, path, "--cold")
+                        with self.assertRaises(adapter["WorkerFailure"]):
+                            adapter["correctness_projection"](case, path, dataset, 0)
+
+                training, future = adapter["prepare_input"](dataset)
+                model = adapter["fit_model"](training, case)
+                uncertainty_case = {**case, "workload": {**case["workload"], "uncertainty": {
+                    "samples": 4, "seed": 17, "intervalWidth": 0.8, "output": "intervals",
+                }}}
+                path.write_text(f"print({(adapter['PROTOCOL_PREFIX'] + '{')!r})\n")
+                with self.assertRaisesRegex(adapter["WorkerFailure"], "uncertainty replay"):
+                    adapter["assert_uncertainty"](model, future, uncertainty_case, path)
+            finally:
+                worker["ADAPTER_PATH"] = original
+
+    def test_coordinator_timeout_reaps_worker_descendants(self):
+        runner = adapter["run_coordinator"]
+        worker = runner.__globals__
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            pid_file = path / "descendant.pid"
+            script = path / "worker.py"
+            script.write_text(
+                "import subprocess, time\n"
+                "from pathlib import Path\n"
+                "child = subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+                "time.sleep(60)\n")
+            cases = path / "cases.json"
+            cases.write_text(json.dumps([{"id": "timeout", "independentRuns": 1, "timeoutSeconds": 1}]))
+            output = path / "result.json"
+            original = worker["ADAPTER_PATH"]
+            worker["ADAPTER_PATH"] = script
+            try:
+                from unittest.mock import patch
+                with patch.dict(os.environ, {"BENCHMARK_CASE_IDS": "", "BENCHMARK_STAGE": "all",
+                                             "BENCHMARK_CASES_PATH": str(cases), "BENCHMARK_OUTPUT_PATH": str(output)}):
+                    runner()
+                self.assertEqual(json.loads(output.read_text())["failures"][0]["stage"], "timeout")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text()), 0)
+            finally:
+                worker["ADAPTER_PATH"] = original
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+
 class PythonDifferentialWorkerTest(unittest.TestCase):
     def run_differential(self, directory, setup, timeout):
         source = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
@@ -597,6 +691,57 @@ CmdStanPyBackend.load_model = lambda self: os.kill(os.getpid(), signal.SIGKILL)
             outcome = self.run_differential(Path(directory), setup, timeout=10)
         self.assertEqual(outcome["error"], "WorkerFailure")
         self.assertEqual(outcome["stage"], "unknown")
+
+    def test_optimizer_with_unusable_csv_is_a_worker_failure(self):
+        for output in ("", "invalid", "lp__,k,m,sigma_obs", "lp__,k,m,sigma_obs\n1,2,3,4"):
+            with self.subTest(output=output), TemporaryDirectory() as directory:
+                path = Path(directory)
+                optimizer = path / "optimizer"
+                optimizer.write_text(f"cat > \"$1\" <<'CSV'\n{output}\nCSV\n" if output else "exit 0\n")
+                setup = f"""
+from cmdstanpy.model import RunSet
+original = RunSet.cmd
+def cmd(self, idx):
+    csv = next(arg[5:] for arg in original(self, idx) if arg.startswith('file=') and arg.endswith('.csv'))
+    return ["/bin/sh", {str(optimizer)!r}, csv]
+RunSet.cmd = cmd
+"""
+                outcome = self.run_differential(path, setup, timeout=10)
+                self.assertEqual(outcome["error"], "WorkerFailure")
+                self.assertEqual(outcome["stage"], "fit")
+
+    def test_ready_after_absolute_deadline_is_a_timeout(self):
+        setup = """
+import multiprocessing.connection
+import time
+wait = multiprocessing.connection.wait
+clock = time.perf_counter
+def late_wait(*args, **kwargs):
+    ready = wait(*args, **kwargs)
+    time.perf_counter = lambda: clock() + 20
+    return ready
+multiprocessing.connection.wait = late_wait
+"""
+        with TemporaryDirectory() as directory:
+            outcome = self.run_differential(Path(directory), setup, timeout=10)
+        self.assertEqual(outcome.get("error"), "CaseTimeout")
+
+    def test_reaps_descendant_when_signaled_optimizer_worker_exits_normally(self):
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            pid_file = directory / "descendant.pid"
+            try:
+                outcome = self.run_with_optimizer(
+                    directory, f"sleep 60 >/dev/null 2>&1 & echo $! > '{pid_file}'; kill -KILL $$", timeout=10)
+                self.assertEqual(outcome["error"], "WorkerFailure")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text()), 0)
+            finally:
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_sigkill_from_cmdstan_is_a_worker_failure(self):
         with TemporaryDirectory() as directory:

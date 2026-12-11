@@ -268,15 +268,16 @@ fn tridiagonalize(mut matrix: DMatrix<f64>) -> (DMatrix<f64>, DVector<f64>, DVec
     let axis = matrix.column(step);
     let axis = &axis.as_slice()[start..];
 
-    for col in start..n {
-      let projection = matrix_row_sum(axis.len() - 1, |i| {
-        axis[i + 1] * vectors[(start + i + 1, col)]
-      });
-      let effect = projection + vectors[(start, col)];
-      vectors[(start, col)] -= tau * effect;
+    // Work on the contiguous portion of each column. Repeated dynamic matrix
+    // indexing here dominates large Newton fits in unoptimized builds.
+    for column in vectors.as_mut_slice().chunks_exact_mut(n).skip(start) {
+      let column = &mut column[start..];
+      let projection = matrix_row_sum(axis.len() - 1, |i| axis[i + 1] * column[i + 1]);
+      let effect = projection + column[0];
+      column[0] -= tau * effect;
 
-      for i in 1..axis.len() {
-        vectors[(start + i, col)] -= (tau * axis[i]) * effect;
+      for (value, &coefficient) in column[1..].iter_mut().zip(&axis[1..]) {
+        *value -= (tau * coefficient) * effect;
       }
     }
   }

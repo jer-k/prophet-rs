@@ -123,14 +123,23 @@ fn child(
         "worker exceeded the protocol size limit".into(),
       ));
     }
-    let line = String::from_utf8_lossy(&stdout)
-      .lines()
-      .rev()
-      .find_map(|line| line.strip_prefix(PROTOCOL))
-      .map(str::to_owned)
-      .ok_or_else(|| WorkerError::Failed("worker omitted its result protocol".into()))?;
-    serde_json::from_str(&line).map_err(|error| WorkerError::Failed(error.to_string()))
+    parse_worker_protocol(&stdout)
   })
+}
+
+fn parse_worker_protocol(stdout: &[u8]) -> std::result::Result<Value, WorkerError> {
+  let stdout = String::from_utf8_lossy(stdout);
+  let mut lines = stdout
+    .lines()
+    .filter_map(|line| line.strip_prefix(PROTOCOL));
+  let line = lines
+    .next()
+    .filter(|_| lines.next().is_none())
+    .ok_or_else(|| {
+      WorkerError::Failed("worker must emit exactly one result protocol line".into())
+    })?;
+
+  serde_json::from_str(line).map_err(|error| WorkerError::Failed(error.to_string()))
 }
 
 fn fresh(case: &Case, case_path: &str, mode: &str, payload: Option<&[u8]>) -> Result<Value> {
@@ -139,7 +148,22 @@ fn fresh(case: &Case, case_path: &str, mode: &str, payload: Option<&[u8]>) -> Re
       WorkerError::Timeout => format!("{mode} worker exceeded {} seconds", case.timeout_seconds),
       WorkerError::Failed(error) => format!("{mode} worker failed: {error}"),
     })?;
+
+  // Verification modes return projections that their callers decode and compare.
+  if !mode.starts_with("--verify-") {
+    require_worker_acknowledgement(&output)?;
+  }
+
   Ok(output)
+}
+
+fn require_worker_acknowledgement(output: &Value) -> Result<()> {
+  ensure(
+    output.as_object().is_some_and(|fields| {
+      fields.len() == 1 && fields.get("status").and_then(Value::as_str) == Some("passed")
+    }),
+    "fresh worker did not acknowledge success",
+  )
 }
 
 fn measure<T>(case: &Case, mut operation: impl FnMut() -> Result<T>) -> Result<Vec<u128>> {
@@ -638,4 +662,25 @@ fn execute() -> Result<()> {
 
 fn main() -> Result<()> {
   execute()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn fresh_worker_requires_a_complete_success_acknowledgement() {
+    for payload in ["{", "{}", r#"{"status":"failed"}"#, r#"{"other":"passed"}"#] {
+      let stdout = format!("log line\n{PROTOCOL}{payload}\n");
+      assert!(
+        !parse_worker_protocol(stdout.as_bytes())
+          .is_ok_and(|output| require_worker_acknowledgement(&output).is_ok())
+      );
+    }
+
+    let passed = format!("{PROTOCOL}{{\"status\":\"passed\"}}\n");
+    assert!(parse_worker_protocol(passed.repeat(2).as_bytes()).is_err());
+    let output = parse_worker_protocol(passed.as_bytes()).unwrap();
+    require_worker_acknowledgement(&output).unwrap();
+  }
 }

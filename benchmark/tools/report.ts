@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { maximumSampleCells } from "effect-prophet";
 
 import type { BenchmarkCase, BenchmarkPhase } from "./case.ts";
+import { caseTimingEvidence, timingComparison } from "./result.ts";
 import type {
   BenchmarkImplementation,
   BenchmarkMeasurement,
@@ -869,12 +870,7 @@ const correctnessForCase = (
 
   const mcmc = mcmcControls(benchmarkCase);
 
-  const comparison =
-    mcmc === undefined &&
-    benchmarkCase.workload.kind === "map" &&
-    benchmarkCase.workload.uncertainty !== undefined
-      ? ("scalar-process-different-public-work" as const)
-      : benchmarkCase.workload.comparison.kind;
+  const comparison = timingComparison(benchmarkCase);
 
   if (failures.length > 0) {
     return {
@@ -890,13 +886,15 @@ const correctnessForCase = (
 
   if (
     rustProjections.length !== benchmarkCase.independentRuns ||
-    pythonProjections.length !== benchmarkCase.independentRuns
+    pythonProjections.length !== benchmarkCase.independentRuns ||
+    rustProjections.some((projection, run) => projection.run !== run) ||
+    pythonProjections.some((projection, run) => projection.run !== run)
   ) {
     return {
       caseId: benchmarkCase.id,
       status: "failed",
       comparison,
-      note: "One or more independent runs omitted local correctness evidence.",
+      note: "Local correctness evidence is missing or duplicated for one or more independent runs.",
     };
   }
 
@@ -924,7 +922,8 @@ const correctnessForCase = (
         JSON.stringify(rust.cutoffs) !== JSON.stringify(python.cutoffs) ||
         rust.trainingRows !== python.trainingRows ||
         rust.assessmentRows !== python.assessmentRows ||
-        rust.rows.length !== python.rows.length
+        rust.rows.length !== rust.assessmentRows ||
+        python.rows.length !== python.assessmentRows
       ) {
         return {
           caseId: benchmarkCase.id,
@@ -1427,35 +1426,22 @@ export const buildBenchmarkReport = (
   rustResult: ImplementationResult,
   pythonResult: ImplementationResult,
   evidenceIds: ReadonlySet<string>,
+  mode: "eligibility" | "final" = "final",
 ): BenchmarkReport => {
-  const correctness = cases.map((benchmarkCase) =>
-    correctnessForCase(benchmarkCase, rustResult, pythonResult, evidenceIds),
-  );
+  const acceptedMeasurements: Array<BenchmarkMeasurement> = [];
+  const correctness = cases.map((benchmarkCase): CaseCorrectnessSummary => {
+    const summary = correctnessForCase(benchmarkCase, rustResult, pythonResult, evidenceIds);
 
-  const passedCases = new Map(
-    correctness.flatMap((summary) =>
-      summary.status === "passed" ? [[summary.caseId, summary] as const] : [],
-    ),
-  );
+    if (mode === "eligibility" || summary.status === "failed") return summary;
 
-  const casesById = new Map(cases.map((benchmarkCase) => [benchmarkCase.id, benchmarkCase]));
+    const timing = caseTimingEvidence(benchmarkCase, rustResult, pythonResult);
+    if ("error" in timing) {
+      return { ...summary, status: "failed", note: timing.error };
+    }
 
-  const acceptedMeasurements = [...rustResult.measurements, ...pythonResult.measurements].filter(
-    (measurement) => {
-      const summary = passedCases.get(measurement.caseId);
-      const benchmarkCase = casesById.get(measurement.caseId);
-
-      return (
-        summary !== undefined &&
-        benchmarkCase !== undefined &&
-        measurement.comparison === summary.comparison &&
-        measurement.evidenceId === benchmarkCase.workload.comparison.evidenceId &&
-        benchmarkCase.phases.includes(measurement.phase) &&
-        measurement.run < benchmarkCase.independentRuns &&
-        measurement.samplesNanoseconds.length === benchmarkCase.measuredIterations
-      );
-    },
-  );
+    acceptedMeasurements.push(...timing.measurements);
+    return summary;
+  });
 
   return {
     schemaVersion: 1,

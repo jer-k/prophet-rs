@@ -1,6 +1,6 @@
 import { Effect, Schema } from "effect";
 
-import { BenchmarkPhaseSchema, EvidenceIdSchema } from "./case.ts";
+import { BenchmarkPhaseSchema, EvidenceIdSchema, type BenchmarkCase } from "./case.ts";
 
 /** Bounded subprocess protocol capacity; name-rich correctness records can exceed Node's 1 MiB default. */
 export const maximumWorkerProtocolBytes = 64 * 1_048_576;
@@ -294,6 +294,66 @@ export const ImplementationResultSchema = Schema.Struct({
 
 /** One implementation's complete raw benchmark output. */
 export type ImplementationResult = typeof ImplementationResultSchema.Type;
+
+/** The measurement contract shared by final reports and retained evidence. */
+export const timingComparison = (benchmarkCase: BenchmarkCase): BenchmarkMeasurement["comparison"] => {
+  const { workload } = benchmarkCase;
+  return workload.kind === "map" && workload.mcmc === undefined && workload.uncertainty !== undefined
+    ? "scalar-process-different-public-work"
+    : workload.comparison.kind;
+};
+
+/** Collect the exact timing matrix for one case, or describe the first invalid slot. */
+export const caseTimingEvidence = (
+  benchmarkCase: BenchmarkCase,
+  rust: ImplementationResult,
+  python: ImplementationResult,
+): { readonly measurements: ReadonlyArray<BenchmarkMeasurement> } | { readonly error: string } => {
+  const { id, phases, independentRuns, measuredIterations, workload } = benchmarkCase;
+  const comparison = timingComparison(benchmarkCase);
+  const measurements: Array<BenchmarkMeasurement> = [];
+
+  for (const [implementation, result] of [["prophet-rs", rust], ["python-prophet", python]] as const) {
+    if (result.implementation !== implementation) {
+      return { error: `Incorrect implementation in ${implementation} timing evidence for ${id}.` };
+    }
+
+    const slots = new Set<string>();
+
+    for (const measurement of result.measurements) {
+      if (measurement.caseId !== id) continue;
+      const { phase, run } = measurement;
+      const slot = `${phase}/${run}`;
+
+      if (
+        measurement.implementation !== result.implementation ||
+        measurement.comparison !== comparison ||
+        measurement.evidenceId !== workload.comparison.evidenceId ||
+        !phases.includes(phase) ||
+        run >= independentRuns ||
+        measurement.samplesNanoseconds.length !== measuredIterations ||
+        slots.has(slot)
+      ) {
+        return { error: `Invalid or duplicate timing evidence for ${id}: ${result.implementation} ${slot}.` };
+      }
+
+      slots.add(slot);
+      measurements.push(measurement);
+    }
+
+    if (slots.size !== phases.length * independentRuns) {
+      return { error: `Missing timing evidence for ${id}: ${result.implementation}.` };
+    }
+  }
+
+  return { measurements };
+};
+
+/** Decode the case IDs admitted to the timing stage by the correctness report. */
+export const parseTimingEligibility = Schema.decodeUnknownEffect(Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  caseIds: Schema.Array(NonEmptyString),
+}));
 
 /** Runtime schema for host and source provenance captured before Compose execution. */
 export const RunManifestSchema = Schema.Struct({

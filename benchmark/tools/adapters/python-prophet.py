@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import importlib.metadata
 import json
@@ -10,6 +11,7 @@ import math
 import os
 import platform
 import resource
+import signal
 import subprocess
 import sys
 import time
@@ -19,6 +21,8 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 import prophet
+from cmdstanpy.model import CmdStanModel
+from cmdstanpy.stanfit import CmdStanMLE
 from prophet import Prophet
 from prophet.serialize import model_from_json, model_to_json
 from prophet.utilities import regressor_coefficients, warm_start_params
@@ -35,6 +39,72 @@ DEFAULT_CASES_PATH = BENCHMARK_ROOT / "cases" / "growth" / "linear" / "public-ap
 DEFAULT_DATA_ROOT = BENCHMARK_ROOT / "inputs"
 DEFAULT_OUTPUT_PATH = BENCHMARK_ROOT / "results" / "runs" / "python-prophet.json"
 MEASUREMENT_SINK: Any = None
+
+
+class WorkerFailure(Exception):
+    """A worker or its optimizer failed at the process or output boundary."""
+
+
+def guard_cmdstan() -> None:
+    """Keep process and CSV failures out of Prophet's model-error and fallback paths."""
+
+    run = CmdStanModel._run_cmdstan
+    read_mle = CmdStanMLE.__init__
+
+    def run_cmdstan(self: CmdStanModel, runset: Any, idx: int, *args: Any, **kwargs: Any) -> None:
+        try:
+            run(self, runset, idx, *args, **kwargs)
+        except Exception as error:
+            raise WorkerFailure("Could not run CmdStan") from error
+        returncode = runset._retcode(idx)
+        if returncode < 0:
+            # Prophet retries RuntimeError from L-BFGS with Newton.
+            raise WorkerFailure(f"CmdStan terminated by signal {-returncode}")
+
+    def read_optimizer_output(self: CmdStanMLE, runset: Any) -> None:
+        try:
+            read_mle(self, runset)
+            parameters = {column.split("[", 1)[0] for column in self.column_names}
+            required = {"lp__", "k", "m", "delta", "beta", "sigma_obs"}
+            values = self.optimized_params_np
+            if (not required <= parameters or values.shape != (len(self.column_names),)
+                    or not np.isfinite(values).all()):
+                raise ValueError("Missing or invalid optimizer parameters")
+        except (OSError, ValueError, IndexError) as error:
+            raise WorkerFailure("CmdStan returned missing or malformed optimizer CSV") from error
+
+    CmdStanModel._run_cmdstan = run_cmdstan
+    CmdStanMLE.__init__ = read_optimizer_output
+
+
+# Prophet also constructs its own models for CV folds and regressor prediction.
+guard_cmdstan()
+
+
+def adopt_orphans() -> None:
+    """Let the Linux coordinator reap descendants abandoned by a case worker."""
+
+    pr_set_child_subreaper = 36
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def kill_case_group(group: int) -> None:
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def reap_case_group(group: int) -> None:
+    # Once the worker has been reaped, its remaining descendants belong to this coordinator.
+    while True:
+        try:
+            os.waitpid(-group, 0)
+        except ChildProcessError:
+            return
 
 
 def read_json(path: Path) -> Any:
@@ -852,8 +922,7 @@ def assert_uncertainty(model: Prophet, frame: pd.DataFrame, benchmark_case: dict
             input=json.dumps({"model": model_to_json(model), "expected": uncertainty_digest(original)}),
             text=True, capture_output=True, timeout=benchmark_case["timeoutSeconds"], check=False,
         )
-        if verified.returncode != 0 or PROTOCOL_PREFIX not in verified.stdout:
-            raise ValueError(verified.stderr or verified.stdout or "Fresh-process uncertainty replay failed")
+        require_worker_acknowledgement(verified, "Fresh-process uncertainty replay")
 
     bounds = intervals[["trend_lower", "trend_upper", "yhat_lower", "yhat_upper"]].to_numpy(dtype=np.float64)
     return {"algorithm": "prophet-1.4.0-scalar-continuous-time", "output": controls["output"],
@@ -926,8 +995,7 @@ def correctness_projection(
             timeout=benchmark_case["timeoutSeconds"],
             check=False,
         )
-        if verified.returncode != 0 or PROTOCOL_PREFIX not in verified.stdout:
-            raise ValueError(verified.stderr or verified.stdout or "Fresh-process restoration failed")
+        require_worker_acknowledgement(verified, "Fresh-process restoration")
 
     uncertainty = benchmark_case["workload"].get("uncertainty")
     uncertainty_evidence = (assert_uncertainty(model, prediction_frame, benchmark_case, case_path)
@@ -1047,8 +1115,7 @@ def process_samples(
             env=os.environ,
         )
         ended = time.perf_counter_ns()
-        if child.returncode != 0 or PROTOCOL_PREFIX not in child.stdout:
-            raise RuntimeError(child.stderr or child.stdout or f"Prophet {mode} worker failed")
+        require_worker_acknowledgement(child, f"Prophet {mode} worker")
         samples.append(ended - started)
     return samples
 
@@ -1268,20 +1335,45 @@ def collect_environment() -> dict[str, Any]:
 
 
 def parse_worker_output(stdout: str) -> dict[str, Any]:
-    """Parse the final prefixed worker protocol line."""
+    """Parse the worker's single prefixed protocol line."""
 
     lines = [line for line in stdout.splitlines() if line.startswith(PROTOCOL_PREFIX)]
-    if not lines:
-        raise ValueError("Prophet worker did not emit its result protocol")
-    value = json.loads(lines[-1][len(PROTOCOL_PREFIX):])
+    if len(lines) != 1:
+        raise ValueError("Prophet worker must emit exactly one result protocol line")
+    value = json.loads(lines[0][len(PROTOCOL_PREFIX):])
     if not isinstance(value, dict):
         raise ValueError("Prophet worker protocol must be an object")
     return value
 
 
+def require_worker_acknowledgement(worker: subprocess.CompletedProcess[str], operation: str) -> None:
+    if worker.returncode != 0:
+        raise WorkerFailure(f"{operation} failed: {(worker.stderr or worker.stdout).strip()[:4000]}")
+    try:
+        if parse_worker_output(worker.stdout) == {"status": "passed"}:
+            return
+    except ValueError as error:
+        raise WorkerFailure(f"{operation} returned an invalid acknowledgement") from error
+    raise WorkerFailure(f"{operation} did not acknowledge success")
+
+
+def run_case_process(case_path: Path, run: int, stage: str, timeout: int) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(ADAPTER_PATH), "--worker", str(case_path), str(run), stage]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=True) as worker:
+        try:
+            stdout, stderr = worker.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(command, worker.returncode, stdout, stderr)
+        finally:
+            kill_case_group(worker.pid)
+            worker.wait()
+            reap_case_group(worker.pid)
+
+
 def run_coordinator() -> None:
     """Run the selected correctness or timing stage and save raw output."""
 
+    adopt_orphans()
     stage = os.environ.get("BENCHMARK_STAGE", "all")
     if stage not in ("all", "correctness", "timing"):
         raise ValueError(f"Unsupported benchmark stage: {stage}")
@@ -1313,21 +1405,7 @@ def run_coordinator() -> None:
         case_path = case_directory / f"{index}.json"
         for run in range(benchmark_case["independentRuns"]):
             try:
-                worker = subprocess.run(
-                    [
-                        sys.executable,
-                        str(ADAPTER_PATH),
-                        "--worker",
-                        str(case_path),
-                        str(run),
-                        stage,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=benchmark_case["timeoutSeconds"],
-                    check=False,
-                    env=os.environ,
-                )
+                worker = run_case_process(case_path, run, stage, benchmark_case["timeoutSeconds"])
             except subprocess.TimeoutExpired:
                 failures.append(
                     {
@@ -1352,9 +1430,13 @@ def run_coordinator() -> None:
                 continue
             try:
                 output = parse_worker_output(worker.stdout)
-                measurements.extend(output["measurements"])
-                if "correctness" in output:
-                    correctness.append(output["correctness"])
+                samples = output["measurements"]
+                projection = None if stage == "timing" else output["correctness"]
+                if not isinstance(samples, list) or (stage != "timing" and not isinstance(projection, dict)):
+                    raise ValueError("Malformed case worker result")
+                measurements.extend(samples)
+                if projection is not None:
+                    correctness.append(projection)
             except (KeyError, TypeError, ValueError) as error:
                 failures.append(
                     {

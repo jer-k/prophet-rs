@@ -5,7 +5,12 @@ import { Effect, Schema } from "effect";
 
 import { BenchmarkArtifactError, readJson } from "./artifacts.ts";
 import { parseBenchmarkCases } from "./case.ts";
-import { parseImplementationResult, parseRunManifest } from "./result.ts";
+import {
+  caseTimingEvidence,
+  parseImplementationResult,
+  parseRunManifest,
+  parseTimingEligibility,
+} from "./result.ts";
 
 const StoredReportSchema = Schema.Struct({
   schemaVersion: Schema.Literal(1),
@@ -95,7 +100,27 @@ export const loadRunEvidence = Effect.fn("benchmark.results.evidence")(function*
     });
   }
 
+  const { caseIds } = yield* readJson(resolve(directory, "eligible-cases.json"), parseTimingEligibility);
+  const eligible = new Set(caseIds);
+
+  if (eligible.size !== caseIds.length || caseIds.some((id) => !ids.includes(id))) {
+    return yield* new BenchmarkArtifactError({ message: "Invalid timing eligibility evidence" });
+  }
+
+  for (const entry of recorded.report.correctness) {
+    if (entry.status === "passed" && !eligible.has(entry.caseId)) {
+      return yield* new BenchmarkArtifactError({ message: `Missing timing eligibility for ${entry.caseId}` });
+    }
+  }
+
   for (const item of selected) {
+    if (eligible.has(item.id)) {
+      const timing = caseTimingEvidence(item, rust, python);
+      if ("error" in timing) {
+        return yield* new BenchmarkArtifactError({ message: timing.error });
+      }
+    }
+
     for (const implementation of [rust, python]) {
       for (let run = 0; run < item.independentRuns; run += 1) {
         const projections = implementation.correctness.filter(

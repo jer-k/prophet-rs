@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -27,8 +32,14 @@ import type { ForecastProjection } from "../result.ts";
 
 const amd64Oracle = resolveContainerPlatform("x64");
 
-// Any generated case works as a carrier; judging reads only its id, traits, growth and targets.
-const carrier = generateCase(1);
+const generated = generateCase(1);
+const carrier = {
+  ...generated,
+  dataset: {
+    ...generated.dataset,
+    predictionRows: [{ timestamp: "2024-01-02T00:00:00.000Z" }],
+  },
+};
 
 /** A case whose training targets span exactly `span`, offset far from zero. */
 const caseWithSpan = (span: number) => ({
@@ -193,6 +204,69 @@ describe("differential reports", () => {
     expect(() =>
       buildDifferentialReport("run-1", 60, amd64Oracle, [carrier], [fitted(1)], []),
     ).toThrow("missing an implementation outcome");
+  });
+
+  it("rejects duplicate outcomes even when the final outcome fitted", () => {
+    expect(() => buildDifferentialReport(
+      "run-1", 60, amd64Oracle, [carrier], [failed("WorkerFailure"), fitted(1)], [fitted(1)],
+    )).toThrow(/duplicate/i);
+  });
+
+  it("treats fitted results with missing rows or incorrect timestamps as worker failures", () => {
+    const caseInput = generated;
+    const complete = {
+      ...fitted(1),
+      status: "fitted" as const,
+      forecasts: caseInput.dataset.predictionRows.map((row) => ({
+        ...forecast(1), timestamp: Date.parse(row.timestamp),
+      })),
+      noiseScale: 0.1,
+    };
+    for (const forecasts of [[], [forecast(1)], complete.forecasts.map((row) => ({
+      ...row, timestamp: row.timestamp + 1,
+    }))]) {
+      const report = buildDifferentialReport(
+        "run-1", 60, amd64Oracle, [caseInput], [{ ...complete, forecasts }], [{ ...complete, forecasts }],
+      );
+      expect(report.counts["worker-failed"]).toBe(1);
+    }
+  });
+
+  it("writes the differential evidence before exiting non-zero for worker failures", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "prophet-differential-"));
+    const location = join(directory, "run-directory");
+    let runDirectory: string | undefined;
+
+    try {
+      await writeFile(join(directory, "docker"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const service = process.argv.at(-1);
+if (!service.endsWith("-differential")) process.exit(0);
+const directory = process.env.BENCHMARK_HOST_RUN_DIRECTORY;
+const [{ id }] = JSON.parse(fs.readFileSync(path.join(directory, "cases.json"), "utf8"));
+fs.writeFileSync(${JSON.stringify(location)}, directory);
+fs.writeFileSync(path.join(directory, service.replace("-differential", ".jsonl")),
+  JSON.stringify({ caseId: id, status: "failed", error: "WorkerFailure", stage: "unknown",
+    message: "test worker crash", seconds: 0 }) + "\\n");
+`, { mode: 0o755 });
+      const execution = spawnSync(process.execPath, [
+        "benchmark/tools/differential-cli.ts", "--no-build", "--case-seed", "1",
+      ], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${directory}:${process.env.PATH}`,
+          BUILDX_BUILDER: "test", GITHUB_STEP_SUMMARY: "" },
+      });
+      runDirectory = await readFile(location, "utf8");
+
+      expect(await readFile(join(runDirectory, "report.md"), "utf8")).toContain("worker-failed");
+      expect((await readFile(join(runDirectory, "mismatches", `${carrier.id}.json`), "utf8")))
+        .toContain("test worker crash");
+      expect(execution.status, execution.stderr).toBe(1);
+    } finally {
+      if (runDirectory !== undefined) await rm(runDirectory, { recursive: true, force: true });
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("decodes JSON-lines outcomes and rejects malformed ones", () => {

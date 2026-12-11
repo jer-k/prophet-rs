@@ -142,12 +142,12 @@ export const makeRunFixture = async () => {
         noiseScale: 0.2, fitQuality: [{ name: "normalized-noise", value: 0.2 }],
         persistenceMaximumAbsoluteError: 0,
       }],
-      measurements: [{
-        caseId: selectedCase.id, implementation: name, phase: "warm-fit",
+      measurements: selectedCase.phases.map((phase) => ({
+        caseId: selectedCase.id, implementation: name, phase,
         comparison: "equivalent-objective", evidenceId: selectedCase.workload.comparison.evidenceId,
         run: 0, samplesNanoseconds: Array.from({ length: selectedCase.measuredIterations }, () => Math.round(1000 * sampleScale)),
         correctness: "locally-passed",
-      }],
+      })),
     });
 
     const rust = implementation("prophet-rs", 0, options.rustSampleScale ?? 1);

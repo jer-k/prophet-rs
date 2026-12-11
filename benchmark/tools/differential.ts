@@ -370,13 +370,43 @@ const workerFailed = (outcome: DifferentialOutcome): boolean =>
   outcome.status === "failed" &&
   (outcome.error === "WorkerFailure" || outcome.error === "CaseTimeout");
 
+const incompleteForecast = (
+  request: DifferentialCase,
+  outcome: DifferentialOutcome,
+): boolean => {
+  if (outcome.status !== "fitted") return false;
+
+  const rows = request.dataset.predictionRows;
+  return (
+    rows.length === 0 ||
+    outcome.forecasts.length !== rows.length ||
+    rows.some((row, index) => Date.parse(row.timestamp) !== outcome.forecasts[index]?.timestamp)
+  );
+};
+
+const forecastProtocolFailure = (outcome: DifferentialOutcome): DifferentialFailure => ({
+  caseId: outcome.caseId,
+  status: "failed",
+  stage: "predict",
+  error: "WorkerFailure",
+  message: "Fitted forecast does not contain the requested rows and timestamps in order",
+  seconds: outcome.seconds,
+});
+
 /** Judge one case from both implementations' outcomes. */
 export const judgeCase = (
   differentialCase: DifferentialCase,
-  rust: DifferentialOutcome,
-  python: DifferentialOutcome,
+  rustOutcome: DifferentialOutcome,
+  pythonOutcome: DifferentialOutcome,
   tolerances: DifferentialTolerances = defaultDifferentialTolerances,
 ): DifferentialCaseResult => {
+  const rust = incompleteForecast(differentialCase, rustOutcome)
+    ? forecastProtocolFailure(rustOutcome)
+    : rustOutcome;
+  const python = incompleteForecast(differentialCase, pythonOutcome)
+    ? forecastProtocolFailure(pythonOutcome)
+    : pythonOutcome;
+
   const base = {
     caseId: differentialCase.id,
     seed: differentialCase.seed,
@@ -563,11 +593,14 @@ export const applyOracleChecks = (
 ): DifferentialReport => {
   const checked = new Set(selectOracleChecks(report.results).map((result) => result.caseId));
 
+  if (perturbedOutcomes.some((outcome) => !checked.has(outcome.caseId))) {
+    throw new Error("Received perturbed oracle outcomes for an unrequested case");
+  }
+
   const results = report.results.map((result) => {
     const differentialCase = cases.find((item) => item.id === result.caseId);
     const rust = rustOutcomes.find((outcome) => outcome.caseId === result.caseId);
     const python = pythonOutcomes.find((outcome) => outcome.caseId === result.caseId);
-    const perturbed = perturbedOutcomes.filter((outcome) => outcome.caseId === result.caseId);
 
     if (
       !checked.has(result.caseId) ||
@@ -577,6 +610,14 @@ export const applyOracleChecks = (
     ) {
       return result;
     }
+
+    const perturbed = perturbedOutcomes
+      .filter((outcome) => outcome.caseId === result.caseId)
+      .map((outcome): PerturbedOutcome =>
+        incompleteForecast(differentialCase, outcome)
+          ? { ...forecastProtocolFailure(outcome), perturbation: outcome.perturbation }
+          : outcome,
+      );
 
     if (
       perturbed.length !== oraclePerturbations.length ||
@@ -631,7 +672,26 @@ export interface DifferentialReport {
   readonly results: ReadonlyArray<DifferentialCaseResult>;
 }
 
-/** Judge every case; a case missing from either outcome file fails the whole run. */
+const indexOutcomes = (
+  requested: ReadonlySet<string>,
+  outcomes: ReadonlyArray<DifferentialOutcome>,
+): ReadonlyMap<string, DifferentialOutcome> => {
+  const byId = new Map<string, DifferentialOutcome>();
+
+  for (const outcome of outcomes) {
+    if (!requested.has(outcome.caseId)) {
+      throw new Error(`Received an outcome for unrequested case ${outcome.caseId}`);
+    }
+    if (byId.has(outcome.caseId)) {
+      throw new Error(`Received a duplicate outcome for case ${outcome.caseId}`);
+    }
+    byId.set(outcome.caseId, outcome);
+  }
+
+  return byId;
+};
+
+/** Judge every case, requiring exactly one outcome from each implementation. */
 export const buildDifferentialReport = (
   runId: string,
   rootSeed: number | undefined,
@@ -641,8 +701,9 @@ export const buildDifferentialReport = (
   pythonOutcomes: ReadonlyArray<DifferentialOutcome>,
   tolerances: DifferentialTolerances = defaultDifferentialTolerances,
 ): DifferentialReport => {
-  const rustById = new Map(rustOutcomes.map((outcome) => [outcome.caseId, outcome]));
-  const pythonById = new Map(pythonOutcomes.map((outcome) => [outcome.caseId, outcome]));
+  const requested = new Set(cases.map((item) => item.id));
+  const rustById = indexOutcomes(requested, rustOutcomes);
+  const pythonById = indexOutcomes(requested, pythonOutcomes);
 
   const results = cases.map((differentialCase) => {
     const rust = rustById.get(differentialCase.id);

@@ -70,15 +70,18 @@ const evidence = Schema.decodeUnknownSync(EvidenceFileSchema)(evidenceInput);
 
 const evidenceIds = new Set(evidence.evidence.map((entry) => entry.id));
 
+const mode = process.env.BENCHMARK_REPORT_MODE === "eligibility" ? "eligibility" : "final";
+
 const report = buildBenchmarkReport(
   manifest,
   selectedCases,
   rustResult,
   pythonResult,
   evidenceIds,
+  mode,
 );
 
-if (process.env.BENCHMARK_REPORT_MODE === "eligibility") {
+if (mode === "eligibility") {
   const caseIds = report.correctness
     .filter((summary) => summary.status === "passed")
     .map((summary) => summary.caseId);

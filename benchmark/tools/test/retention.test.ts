@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import { retainRun } from "../retention.ts";
 import { loadStoredReport } from "../stored-results.ts";
+import { parseImplementationResult } from "../result.ts";
 import { makeRunFixture } from "./run-fixture.ts";
 import { makeRecordingTracer } from "./tracing.ts";
 
@@ -45,6 +46,24 @@ describe("explicit benchmark retention", () => {
       const recorded = await Effect.runPromise(loadStoredReport(failed));
       expect(recorded.report.correctness[0]?.status).toBe("failed");
       expect(recorded.report.timings).toHaveLength(0);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["missing", "duplicate"])("refuses retention with %s eligible measurement evidence", async (variant) => {
+    const fixture = await makeRunFixture();
+
+    try {
+      const source = await fixture.writeRun("incomplete-timing");
+      const path = resolve(source, "python-prophet.json");
+      const python = await Effect.runPromise(parseImplementationResult(JSON.parse(await readFile(path, "utf8"))));
+      const measurements = variant === "missing" ? [] : [...python.measurements, ...python.measurements];
+      await writeFile(path, JSON.stringify({ ...python, measurements }));
+
+      await expect(Effect.runPromise(
+        retainRun(fixture.benchmarkRoot, "incomplete-timing", "flat-growth"),
+      )).rejects.toThrow(/timing/i);
     } finally {
       await rm(fixture.root, { recursive: true, force: true });
     }

@@ -274,6 +274,8 @@ const main = async (): Promise<void> => {
   process.stdout.write(
     `${failing.length} parity failures and ${sensitive.length} oracle-sensitive cases in ${cases.length} cases. Report: ${resolve(runDirectory, "report.md")}\n`,
   );
+
+  if (report.counts["worker-failed"] > 0) process.exitCode = 1;
 };
 
 // Parity failures are reported, never fatal; only infrastructure failures exit non-zero.
