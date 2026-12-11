@@ -1,9 +1,9 @@
 #![doc = include_str!("../README.md")]
 //!
-//! As in Python, a holiday affects forecasts only under a name seen in the history.
+//! As in Python, a country holiday affects forecasts only under a name selected at fit time.
 //! Many lunar holidays are renamed once their dates are estimates, usually from
-//! 2027: `Eid al-Fitr` becomes `Eid al-Fitr (estimated)`. A model ignores
-//! the renamed dates unless its history includes that name.
+//! 2027: `Eid al-Fitr` becomes `Eid al-Fitr (estimated)`. A model's history must
+//! represent a calendar year that contains the new name for the helper to select it.
 //!
 //! Use the timestamps of the rows that participate in the fit. This crate
 //! selects country holiday names from the history years. Python can also retain
@@ -76,8 +76,8 @@ pub fn supported_country_codes() -> impl ExactSizeIterator<Item = &'static str> 
 /// read as timezone-free times. Empty history and years outside the snapshot
 /// return an error. In-range years with missing data use what's available.
 ///
-/// For sampled models in cross-validation, a holiday name first seen after a fold's cutoff widens
-/// that day's interval because the holiday names are selected from the whole history.
+/// For cross-validation, call this with the full usable history. Each fold selects
+/// country names again using only its training years, and keeps all custom holidays.
 pub fn country_holidays(country: &str, history: &[i64]) -> Result<Vec<Holiday>, Error> {
   let index = COUNTRIES
     .binary_search_by_key(&country, |&(code, _)| code)
@@ -103,9 +103,16 @@ pub fn country_holidays(country: &str, history: &[i64]) -> Result<Vec<Holiday>, 
       dates[name].get_or_insert_default();
     }
   }
-  for &(day, name) in calendar.years.iter().flatten() {
-    if let Some(dates) = &mut dates[name] {
-      dates.push(day * DAY_MS);
+  let mut calendar_years = vec![Vec::new(); calendar.names.len()];
+  for (index, occurrences) in calendar.years.iter().enumerate() {
+    let year = calendar.first_year + index as i64;
+    for &(day, name) in occurrences {
+      if let Some(dates) = &mut dates[name] {
+        dates.push(day * DAY_MS);
+        if calendar_years[name].last() != Some(&year) {
+          calendar_years[name].push(year);
+        }
+      }
     }
   }
 
@@ -114,11 +121,12 @@ pub fn country_holidays(country: &str, history: &[i64]) -> Result<Vec<Holiday>, 
       .names
       .into_iter()
       .zip(dates)
-      .filter_map(|(name, dates)| {
+      .zip(calendar_years)
+      .filter_map(|((name, dates), years)| {
         let mut dates = dates?;
         dates.sort_unstable();
         dates.dedup();
-        Some(Holiday::new(name, dates))
+        Some(Holiday::from_country_calendar(name, dates, years))
       })
       .collect(),
   )

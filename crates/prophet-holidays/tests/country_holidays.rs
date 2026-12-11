@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 
-use prophet_core::prophet::{BuiltIn, Changepoints, ComponentMode, Growth, Holiday, Prophet, Rows};
+use prophet_core::diagnostics::{CrossValidation, cross_validate};
+use prophet_core::prophet::{
+  BuiltIn, Changepoints, ComponentMode, Growth, Holiday, IntervalOptions, Prophet, Rows, Sampling,
+};
 use prophet_holidays::country_holidays;
 use serde_json::Value;
 
@@ -129,6 +132,76 @@ fn calendar_names_and_dates_match_python_features() {
     model.holidays = country_holidays(country, &history).unwrap();
     assert_features(&model, case, country, &history, &prediction);
   }
+}
+
+#[test]
+fn cross_validation_selects_country_names_by_training_year_and_keeps_custom_names() {
+  const DAY: i64 = 86_400_000;
+  const NAME: &str = "Juneteenth National Independence Day";
+  let january_2020 = epoch(&Value::from("2020-01-01"));
+  let december_2020 = epoch(&Value::from("2020-12-31"));
+  let january_2021 = december_2020 + DAY;
+  let juneteenth = epoch(&Value::from("2021-06-19"));
+  let history: Vec<_> = (january_2020..=january_2021)
+    .step_by(DAY as usize)
+    .chain([juneteenth])
+    .collect();
+  let values: Vec<_> = (0..history.len())
+    .map(|row| 30.0 + 0.25 * (row % 7) as f64)
+    .collect();
+  let rows = Rows::new(&history);
+  let mut model = Prophet::default();
+  model.growth = Growth::Flat;
+  model.changepoints = Changepoints::At(Vec::new());
+  model.yearly = BuiltIn::Off;
+  model.weekly = BuiltIn::Off;
+  model.daily = BuiltIn::Off;
+  model.holidays_prior_scale = 0.5;
+  model.sampling = Some(Sampling::new(120, 5));
+  model.holidays = country_holidays("US", &history).unwrap();
+  assert!(model.holidays.iter().any(|holiday| holiday.name == NAME));
+
+  let mut options = CrossValidation::new(170 * DAY);
+  options.cutoffs = Some(vec![december_2020]);
+  options.intervals = Some(IntervalOptions::new(1_000, 0.8, 5));
+  let earlier = cross_validate(&model, &rows, &values, &options).unwrap();
+
+  let mut manual_fold = model.clone();
+  manual_fold.holidays = country_holidays("US", &[december_2020]).unwrap();
+  assert_eq!(
+    earlier,
+    cross_validate(&manual_fold, &rows, &values, &options).unwrap()
+  );
+  let early_juneteenth = earlier
+    .iter()
+    .find(|row| row.timestamp == juneteenth)
+    .unwrap();
+  let (lower, upper) = early_juneteenth.interval.unwrap();
+  // Python Prophet 1.4.0 with holidays 0.104, the same training series and 80% bounds.
+  // Independent samplers use different draws.
+  assert!((lower - 30.14).abs() < 0.35, "lower: {lower}");
+  assert!((upper - 31.39).abs() < 0.35, "upper: {upper}");
+
+  options.horizon_ms = juneteenth - january_2021;
+  options.cutoffs = Some(vec![january_2021]);
+  let later = cross_validate(&model, &rows, &values, &options).unwrap();
+  let (lower, upper) = later[0].interval.unwrap();
+  assert!(
+    upper - lower > 10.0,
+    "same-year interval: [{lower}, {upper}]"
+  );
+
+  options.horizon_ms = 170 * DAY;
+  options.cutoffs = Some(vec![december_2020]);
+  // A user-provided event with a future-only name is part of every fold's design.
+  manual_fold.holidays.push(Holiday::new(NAME, [juneteenth]));
+  let custom = cross_validate(&manual_fold, &rows, &values, &options).unwrap();
+  let custom_juneteenth = custom
+    .iter()
+    .find(|row| row.timestamp == juneteenth)
+    .unwrap();
+  let (lower, upper) = custom_juneteenth.interval.unwrap();
+  assert!(upper - lower > 10.0, "custom interval: [{lower}, {upper}]");
 }
 
 #[test]

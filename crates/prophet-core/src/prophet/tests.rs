@@ -1975,11 +1975,9 @@ fn rejects_holiday_windows_before_expanding_offsets() {
   for (lower_window, upper_window) in [(i64::MIN, i64::MAX), (i64::MIN, 0), (0, DAY_MS)] {
     let prophet = Prophet {
       holidays: vec![Holiday {
-        name: "sale".to_owned(),
-        dates: vec![times[2]],
         lower_window,
         upper_window,
-        prior_scale: None,
+        ..Holiday::new("sale", [times[2]])
       }],
       ..Prophet::default()
     };

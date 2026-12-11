@@ -123,9 +123,15 @@ pub struct Holiday {
   pub upper_window: i64,
   /// `None` takes the model's `holidays_prior_scale`.
   pub prior_scale: Option<f64>,
+  #[cfg_attr(
+    feature = "serde",
+    serde(default, skip_serializing_if = "Option::is_none")
+  )]
+  pub(crate) country_calendar_years: Option<Vec<i64>>,
 }
 
 impl Holiday {
+  /// Define a custom holiday whose dates are available to every fit, including CV folds.
   pub fn new(name: impl Into<String>, dates: impl Into<Vec<i64>>) -> Self {
     Self {
       name: name.into(),
@@ -133,6 +139,23 @@ impl Holiday {
       lower_window: 0,
       upper_window: 0,
       prior_scale: None,
+      country_calendar_years: None,
+    }
+  }
+
+  /// Define a generated country holiday with the calendar years that contain its name.
+  ///
+  /// Cross-validation uses those years to select country holiday names for each fold.
+  /// Supply all dates from the snapshot so a selected name can contribute to predictions
+  /// in future years. The `prophet-holidays` crate uses this constructor automatically.
+  pub fn from_country_calendar(
+    name: impl Into<String>,
+    dates: impl Into<Vec<i64>>,
+    years: impl Into<Vec<i64>>,
+  ) -> Self {
+    Self {
+      country_calendar_years: Some(years.into()),
+      ..Self::new(name, dates)
     }
   }
 }
@@ -1611,7 +1634,7 @@ impl FittedProphet {
     self.posterior.as_ref()?.diagnostics.as_ref()
   }
 
-  /// Forecast each row.
+  /// Forecast each row in the supplied order.
   pub fn predict(&self, rows: &Rows<'_>) -> Result<Forecast, Error> {
     let (matrix, masks) = self.prediction_features(rows)?;
 

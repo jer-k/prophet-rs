@@ -1,8 +1,9 @@
 //! Rolling-origin cross-validation and forecast accuracy metrics.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::calendar::DAY_MS;
+use crate::calendar::{DAY_MS, year};
 use crate::piecewise_map::PiecewiseMapError;
 use crate::prophet::{
   Changepoints, Error as ModelError, Growth, IntervalOptions, Prophet, Rows, ScalingMode,
@@ -222,6 +223,8 @@ fn generate_sorted_cutoffs(
 /// Folds use the scaling in `options`, which defaults to `AbsMax` as in Python Prophet.
 /// Regressor standardization uses each fold's training rows. Python Prophet can retain
 /// the full model's statistics when a regressor is constant within a fold.
+/// Country holiday names are selected from the fold's training years. Custom holidays
+/// remain available in every fold, including those with dates after its cutoff.
 ///
 /// ```
 /// use prophet_core::diagnostics::{CrossValidation, cross_validate};
@@ -248,6 +251,16 @@ pub fn cross_validate(
   let mut model = model.with_resolved_seasonalities(&sorted);
   model.scaling = options.scaling;
 
+  let has_country_holidays = model
+    .holidays
+    .iter()
+    .any(|holiday| holiday.country_calendar_years.is_some());
+  let custom_holiday_names: BTreeSet<_> = model
+    .holidays
+    .iter()
+    .filter(|holiday| holiday.country_calendar_years.is_none())
+    .map(|holiday| holiday.name.as_str())
+    .collect();
   let cutoffs = plan_cutoffs(&sorted, &model, options)?;
   let mut result = Vec::new();
   for (index, cutoff) in cutoffs.into_iter().enumerate() {
@@ -264,6 +277,17 @@ pub fn cross_validate(
     let mut fold = model.clone();
     if let Changepoints::At(points) = &mut fold.changepoints {
       points.retain(|&point| point < sorted[training - 1]);
+    }
+
+    if has_country_holidays {
+      let training_years: BTreeSet<_> = sorted[..training].iter().copied().map(year).collect();
+      fold.holidays.retain(|holiday| {
+        custom_holiday_names.contains(holiday.name.as_str())
+          || holiday
+            .country_calendar_years
+            .as_ref()
+            .is_some_and(|years| years.iter().any(|year| training_years.contains(year)))
+      });
     }
 
     let fitted = fold

@@ -12,18 +12,7 @@ pub(crate) struct Month(i64);
 
 impl Month {
   pub(crate) fn from_timestamp(timestamp: i64) -> (Self, i64) {
-    let day = timestamp.div_euclid(DAY_MS) + EPOCH_DAY;
-    let cycle_year = day.div_euclid(DAYS_PER_CYCLE) * 400;
-    let day_in_cycle = day.rem_euclid(DAYS_PER_CYCLE);
-    let mut year_in_cycle = day_in_cycle / 365;
-
-    // Ignoring leap days can overestimate the year by at most one within a cycle.
-    if days_before_year(year_in_cycle) > i128::from(day_in_cycle) {
-      year_in_cycle -= 1;
-    }
-
-    let year = cycle_year + year_in_cycle;
-    let day_in_year = day_in_cycle - days_before_year(year_in_cycle) as i64;
+    let (year, day_in_year) = year_and_day(timestamp);
     let month = (0..12)
       .rfind(|&month| month_start(year, month) <= day_in_year)
       .unwrap_or(0);
@@ -57,6 +46,26 @@ impl Month {
   fn year_and_month(self) -> (i64, usize) {
     (self.0.div_euclid(12), self.0.rem_euclid(12) as usize)
   }
+}
+
+pub(crate) fn year(timestamp: i64) -> i64 {
+  year_and_day(timestamp).0
+}
+
+fn year_and_day(timestamp: i64) -> (i64, i64) {
+  let day = timestamp.div_euclid(DAY_MS) + EPOCH_DAY;
+  let cycle_year = day.div_euclid(DAYS_PER_CYCLE) * 400;
+  let day_in_cycle = day.rem_euclid(DAYS_PER_CYCLE);
+  let mut year_in_cycle = day_in_cycle / 365;
+
+  // Ignoring leap days can overestimate the year by at most one within a cycle.
+  if days_before_year(year_in_cycle) > i128::from(day_in_cycle) {
+    year_in_cycle -= 1;
+  }
+
+  let day_in_year = day_in_cycle - days_before_year(year_in_cycle) as i64;
+
+  (cycle_year + year_in_cycle, day_in_year)
 }
 
 fn days_before_year(year: i64) -> i128 {

@@ -47,6 +47,9 @@ Cross-validation standardizes regressors using each fold's training rows. Python
 Prophet can retain the full model's statistics when a regressor is constant within a
 fold.
 
+Country holiday names are selected again from each fold's training years. Custom
+holidays remain available in every fold, including dates after the cutoff.
+
 Rolling metrics preserve input order among forecasts with equal horizons. Python
 Prophet uses an unstable sort, so MDAPE can differ when a window splits a tied group.
 
