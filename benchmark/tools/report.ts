@@ -21,9 +21,7 @@ import {
 } from "./uncertainty.ts";
 
 // Evaluation phases whose cases gate prophet-rs's metrics on Python's own CV rows.
-const metricParityPhases: ReadonlySet<BenchmarkPhase> = new Set([
-  "evaluation-metrics-monthly",
-]);
+const metricParityPhases: ReadonlySet<BenchmarkPhase> = new Set(["evaluation-metrics-monthly"]);
 
 const metricParityFailure = (
   aggregation: string,
@@ -33,14 +31,23 @@ const metricParityFailure = (
   const result = spawnSync(adapter, ["--metric-parity"], {
     input: JSON.stringify({ aggregation, evaluation }),
     encoding: "utf8",
+    timeout: 30_000,
+    killSignal: "SIGKILL",
   });
 
-  if (result.status !== 0) {
-    return result.error?.message ?? (result.stderr.trim() || "prophet-rs metric verification failed.");
+  if (result.error !== undefined || result.status !== 0) {
+    const detail =
+      result.error?.message ??
+      (result.stderr.trim() || result.signal || `exit status ${result.status}`);
+
+    throw new Error(`prophet-rs metric verifier failed (${detail})`, { cause: result.error });
   }
 
   const reply: unknown = JSON.parse(result.stdout);
-  return reply === null ? undefined : typeof reply === "string" ? reply : "Invalid metric reply.";
+  if (reply === null) return undefined;
+  if (typeof reply === "string" && reply.length > 0) return reply;
+
+  throw new Error("prophet-rs metric verifier returned an invalid reply");
 };
 
 /** Distribution summary derived from retained raw timing samples. */
@@ -154,7 +161,7 @@ export interface BenchmarkReport {
     readonly country: string | undefined;
     readonly coverage: string | undefined;
     readonly snapshot: BenchmarkCase["calendarSnapshot"];
-    readonly embedded: boolean;
+    readonly bundledSnapshotVerified: boolean;
     readonly trainingYears: ReadonlyArray<number>;
     readonly eventColumns: number | undefined;
     readonly rustModelBytes: number | undefined;
@@ -998,8 +1005,15 @@ const correctnessForCase = (
         parity
           ? "Aligned folds, rows, targets and point forecasts passed, and prophet-rs's built-in metrics on Python's own CV rows equal performance_metrics exactly in both horizon units; public evaluation/metric work differs."
           : "Aligned folds, rows, targets and point forecasts passed; public evaluation/uncertainty/metric/report work differs.",
+        benchmarkCase.phases.some(
+          (phase) => phase === "evaluation-metrics" || phase === "evaluation-metrics-monthly",
+        )
+          ? "Metric timings use precomputed CV rows. Rust also calculates MSE and MDAPE."
+          : "",
         "Absolute times only.",
-      ].join(" "),
+      ]
+        .filter((line) => line.length > 0)
+        .join(" "),
     };
   }
 
@@ -1178,8 +1192,9 @@ const correctnessForCase = (
       (projection) =>
         projection.uncertainty === undefined ||
         projection.uncertainty.output !== controls.output ||
-        projection.uncertainty.samples !==
-          (draws === undefined ? controls.samples : posteriorPathCount(controls.samples, draws)) ||
+        (pythonProjections.includes(projection) &&
+          projection.uncertainty.samples !==
+            (draws === undefined ? controls.samples : posteriorPathCount(controls.samples, draws))) ||
         projection.uncertainty.rows === 0 ||
         (benchmarkCase.datasetIdentity !== undefined &&
           projection.uncertainty.rows !== benchmarkCase.datasetIdentity.predictionRows) ||
@@ -1501,7 +1516,9 @@ export const buildBenchmarkReport = (
           country: selection?.country,
           coverage: selection?.coverage,
           snapshot: benchmarkCase.calendarSnapshot,
-          embedded: rust?.calendarSnapshotId !== undefined,
+          bundledSnapshotVerified:
+            rust?.calendarSnapshotId !== undefined &&
+            rust.calendarSnapshotId === benchmarkCase.calendarSnapshot?.snapshotId,
           trainingYears: rust?.countryHolidays?.trainingYears ?? [],
           eventColumns: rust?.eventColumnCount,
           rustModelBytes: rust?.serializedModelBytes,
@@ -1637,13 +1654,13 @@ export const renderBenchmarkMarkdown = (report: BenchmarkReport): string => {
       "",
       "## Country calendars and serialized models",
       "",
-      "Country fits include bundled lookup/decoding; prediction and restoration use embedded per-country data without replacing the saved snapshot. Explicit controls use identical fitted names, occurrences, priors and modes. Bytes are UTF-8 public model JSON, not gzip or per-call allocation. Empty/partial provider output is not completeness evidence. Failed cases remain visible; missing measurements are n/a.",
+      "Country fits include bundled lookup and decoding. Prediction and restoration use the holiday columns saved in the model. Snapshot verification compares the ID declared by the bundled manifest with the case declaration. Explicit controls use identical fitted names, occurrences, priors and modes. Model sizes count UTF-8 JSON bytes.",
       "",
-      "| Case | Run | Country / coverage | Provider | Snapshot | Embedded country | Represented training years | Event columns | prophet-rs model bytes | Python model bytes |",
+      "| Case | Run | Country / coverage | Provider | Snapshot | Bundled snapshot verified | Represented training years | Event columns | prophet-rs model bytes | Python model bytes |",
       "| --- | ---: | --- | --- | --- | --- | --- | ---: | ---: | ---: |",
       ...report.calendars.map(
         (item) =>
-          `| ${item.caseId} | ${item.run} | ${item.country ?? "explicit"} / ${item.coverage ?? "n/a"} | ${item.snapshot?.prophet ?? "n/a"} / ${item.snapshot?.holidays ?? "n/a"} | ${item.snapshot?.snapshotId ?? "n/a"} | ${item.embedded} | ${item.trainingYears.join(", ") || "n/a"} | ${item.eventColumns ?? "n/a"} | ${item.rustModelBytes ?? "n/a"} | ${item.pythonModelBytes ?? "n/a"} |`,
+          `| ${item.caseId} | ${item.run} | ${item.country ?? "explicit"} / ${item.coverage ?? "n/a"} | ${item.snapshot?.prophet ?? "n/a"} / ${item.snapshot?.holidays ?? "n/a"} | ${item.snapshot?.snapshotId ?? "n/a"} | ${item.bundledSnapshotVerified} | ${item.trainingYears.join(", ") || "n/a"} | ${item.eventColumns ?? "n/a"} | ${item.rustModelBytes ?? "n/a"} | ${item.pythonModelBytes ?? "n/a"} |`,
       ),
     );
   }
@@ -1688,7 +1705,7 @@ export const renderBenchmarkMarkdown = (report: BenchmarkReport): string => {
     "",
     "## Checks outside the public API",
     "",
-    "The Rust API exposes fitted noise and posterior sampler diagnostics. MAP optimizer objective and stationarity checks are omitted. The Rust interval API exposes bounds, so its raw-draw quantile reconstruction is omitted. Evaluation checks the built-in metrics exposed by both libraries.",
+    "The Rust API exposes fitted noise and posterior sampler diagnostics. MAP optimizer objective and stationarity checks are omitted. The Rust interval API exposes bounds. The report omits Rust path counts and raw-draw quantile reconstruction. Evaluation checks the built-in metrics exposed by both libraries.",
     "",
     "## Uncertainty workloads",
     "",
@@ -1696,13 +1713,13 @@ export const renderBenchmarkMarkdown = (report: BenchmarkReport): string => {
     "",
     "Both anomaly phases include a fresh fit, in-sample intervals and strict exceedance. Both libraries must flag every declared outlier.",
     "",
-    "| Case | N | Features | Changepoints | Rows | Future | Horizon (days) | S | Output | Dataset recipe / SHA-256 | Evidence |",
+    "| Case | N | Features | Changepoints | Rows | Future | Horizon (days) | Requested samples | Output | Dataset recipe / SHA-256 | Evidence |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |",
     ...reportWorkloadRows(report),
     "",
     "## Evaluation workloads",
     "",
-    "Point alignment is gated before timing. Both adapters perform sequential cross-validation. Python starts with an untimed full-history fit and uses vectorized intervals. The measurements describe absolute times for each public API.",
+    "Point alignment is gated before timing. Point and interval timings include adapter input conversion and sequential cross-validation. Python also times the full-history fit required by its API and uses vectorized intervals. The measurements describe absolute times for each public API.",
     "",
     "| Case | Recipe / SHA-256 | Model | C | F | Training visits | Assessment rows | Features | Points | S | Seed / width | Metric aggregation | Candidate option hashes (input order) |",
     "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |",

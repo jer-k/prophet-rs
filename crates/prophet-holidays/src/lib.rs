@@ -73,6 +73,9 @@ pub fn supported_country_codes() -> impl ExactSizeIterator<Item = &'static str> 
 /// Country codes are case-sensitive. History timestamps are epoch milliseconds
 /// read as timezone-free times. Empty history and years outside the snapshot
 /// return an error. In-range years with missing data use what's available.
+///
+/// For sampled models in cross-validation, a holiday name first seen after a fold's cutoff widens
+/// that day's interval because the holiday names are selected from the whole history.
 pub fn country_holidays(country: &str, history: &[i64]) -> Result<Vec<Holiday>, Error> {
   let index = COUNTRIES
     .binary_search_by_key(&country, |&(code, _)| code)

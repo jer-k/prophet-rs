@@ -429,7 +429,7 @@ describe("benchmark reporting", () => {
     });
     expect(passing.calendars[0]).toMatchObject({
       country: "BV",
-      embedded: true,
+      bundledSnapshotVerified: true,
       eventColumns: 0,
       rustModelBytes: 2000,
       pythonModelBytes: 1000,

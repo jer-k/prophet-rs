@@ -248,7 +248,9 @@ seasonalities, events, regressors, logistic capacities and floors, and explicit 
 changepoints. About one case in six uses only library defaults. Both libraries run through the
 benchmark images: prophet-rs via the Rust adapter and Python via the benchmark adapter's
 `configure_model`, `fit_model` and `forecast_projection`, so a case means the same thing here as
-in a benchmark. Nothing is timed.
+in a benchmark. Each Rust case runs in a fresh process so a timeout or crash leaves subsequent
+cases available. Both adapters use the deadline specified by `DIFFERENTIAL_CASE_TIMEOUT_SECONDS`
+(300 seconds by default).
 
 Each case is judged by `tools/differential.ts`. Forecast, trend, additive and component
 differences are divided by the training target's span, because generated targets range from

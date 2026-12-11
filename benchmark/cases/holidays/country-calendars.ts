@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { Effect } from "effect";
 import { inspectCountryHolidays } from "effect-prophet";
 
@@ -47,20 +45,14 @@ const explicitCountryEvents = Effect.fnUntraced(function* (
     ];
   });
 
-  return { events, provider: training.provider };
+  return { events, snapshot: { snapshotId: training.snapshotId, ...training.provider } };
 });
 
 /** Declare country workloads and equivalent explicit-event controls using pinned public inspection. */
 export const countryHolidayCases = Effect.fn("benchmark.catalog.country-holidays")(function* (
   template: BenchmarkCase,
 ): Effect.fn.Return<ReadonlyArray<BenchmarkCase>, import("effect-prophet").CountryHolidayError> {
-  const { events: explicitEvents, provider } = yield* explicitCountryEvents("US", [2024], [2025]);
-
-  const manifest = new URL("../../../crates/prophet-holidays/calendars/manifest.json", import.meta.url);
-  const snapshot = {
-    ...provider,
-    snapshotId: `sha256:${createHash("sha256").update(readFileSync(manifest)).digest("hex")}`,
-  };
+  const { events: explicitEvents, snapshot } = yield* explicitCountryEvents("US", [2024], [2025]);
 
   const customEvents = ["2024-01-01", "2024-01-05", "2025-01-01", "2025-01-05"].map((date) => ({
     name: "launch",

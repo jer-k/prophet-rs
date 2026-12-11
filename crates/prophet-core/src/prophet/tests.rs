@@ -24,6 +24,96 @@ fn component<'a>(forecast: &'a Forecast, name: &str) -> &'a [f64] {
 }
 
 #[test]
+fn holiday_window_offsets_have_distinct_columns() {
+  let timestamps = [-DAY_MS, 0, DAY_MS];
+  let config = Prophet {
+    holidays: vec![Holiday {
+      lower_window: -1,
+      upper_window: 1,
+      ..Holiday::new("event", vec![0])
+    }],
+    ..Prophet::default()
+  };
+
+  let features = config.resolve_features(timestamps.len(), &[]).unwrap();
+  let matrix = features.matrix::<Vec<f64>>(&timestamps, &[]).unwrap();
+  assert_eq!(
+    matrix.values.as_slice(),
+    &[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+  );
+}
+
+#[test]
+fn holiday_activates_the_utc_day_before_the_epoch() {
+  let noon = -DAY_MS / 2;
+  let timestamps = [-DAY_MS, noon, 0];
+  let config = Prophet {
+    holidays: vec![Holiday::new("event", vec![noon])],
+    ..Prophet::default()
+  };
+
+  let features = config.resolve_features(timestamps.len(), &[]).unwrap();
+  let matrix = features.matrix::<Vec<f64>>(&timestamps, &[]).unwrap();
+  assert_eq!(matrix.values.as_slice(), &[1.0, 1.0, 0.0]);
+}
+
+#[test]
+fn always_standardizes_a_binary_regressor() {
+  let regressor = Regressor {
+    standardize: Standardize::Always,
+    ..Regressor::new("promotion")
+  };
+  assert_eq!(
+    standardization(&regressor, &[0.0, 1.0]),
+    Ok((0.5, 0.5_f64.sqrt()))
+  );
+}
+
+#[test]
+fn regressor_without_a_prior_uses_the_holiday_prior() {
+  let config = Prophet {
+    regressors: vec![Regressor::new("promotion")],
+    holidays_prior_scale: 2.0,
+    seasonality_prior_scale: 3.0,
+    ..Prophet::default()
+  };
+
+  let features = config.resolve_features(2, &[vec![0.0, 1.0]]).unwrap();
+  assert_eq!(features.regressors[0].prior_scale, 2.0);
+}
+
+#[test]
+fn duplicate_timestamps_do_not_enable_automatic_seasonality() {
+  let timestamps = [0, 0, 7 * DAY_MS, 14 * DAY_MS];
+
+  assert!(
+    Prophet::default()
+      .resolve_seasonalities(&timestamps)
+      .is_empty()
+  );
+}
+
+#[test]
+fn unsorted_explicit_changepoints_fit_in_timestamp_order() {
+  let dates = days(0..12);
+  let rows = Rows::new(&dates);
+  let values = sales(12);
+  let sorted = Prophet {
+    changepoints: Changepoints::At(vec![dates[3], dates[8]]),
+    ..Prophet::default()
+  };
+  let unsorted = Prophet {
+    changepoints: Changepoints::At(vec![dates[8], dates[3]]),
+    ..sorted.clone()
+  };
+
+  assert_eq!(
+    unsorted.fit(&rows, &values).unwrap(),
+    sorted.fit(&rows, &values).unwrap()
+  );
+}
+
+#[test]
 fn matches_python_linear_fits() {
   let fixture: Value = serde_json::from_str(include_str!(
     "../../../../integration/fixtures/prophet-1.4.0/linear-map-fit.json"

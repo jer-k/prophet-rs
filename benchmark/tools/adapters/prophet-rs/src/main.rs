@@ -1,15 +1,16 @@
 use std::env;
 use std::fs::{self, File};
 use std::hint::black_box;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
-use prophet_core::prophet::{Error as ProphetError, FittedProphet, PiecewiseMapError};
+use prophet_core::prophet::{Error as ProphetError, FittedProphet};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
 
@@ -45,7 +46,7 @@ enum WorkerError {
 }
 
 fn child(
-  case: &Case,
+  timeout_seconds: u64,
   args: &[&str],
   payload: Option<&[u8]>,
 ) -> std::result::Result<Value, WorkerError> {
@@ -84,13 +85,13 @@ fn child(
       _ => Ok(()),
     });
 
-    let status = process
-      .wait_timeout(Duration::from_secs(case.timeout_seconds))
-      .map_err(failed)?;
-    let Some(status) = status else {
-      let _ = process.kill();
-      let _ = process.wait();
-      return Err(WorkerError::Timeout);
+    let status = match process.wait_timeout(Duration::from_secs(timeout_seconds)) {
+      Ok(Some(status)) => status,
+      result => {
+        let _ = process.kill();
+        let _ = process.wait();
+        return Err(result.err().map_or(WorkerError::Timeout, failed));
+      }
     };
 
     let stdout = out
@@ -102,13 +103,16 @@ fn child(
       .map_err(|_| WorkerError::Failed("worker error reader panicked".into()))?
       .map_err(failed)?;
     if !status.success() {
-      return Err(WorkerError::Failed(
-        String::from_utf8_lossy(&stderr)
-          .trim()
-          .chars()
-          .take(4_000)
-          .collect(),
-      ));
+      let details: String = String::from_utf8_lossy(&stderr)
+        .trim()
+        .chars()
+        .take(4_000)
+        .collect();
+      return Err(WorkerError::Failed(if details.is_empty() {
+        status.to_string()
+      } else {
+        format!("{status}: {details}")
+      }));
     }
     writer
       .join()
@@ -129,11 +133,12 @@ fn child(
   })
 }
 
-fn fresh(case: &Case, mode: &str, payload: Option<&[u8]>) -> Result<Value> {
-  let output = child(case, &[mode, &case.id], payload).map_err(|error| match error {
-    WorkerError::Timeout => format!("{mode} worker exceeded {} seconds", case.timeout_seconds),
-    WorkerError::Failed(error) => format!("{mode} worker failed: {error}"),
-  })?;
+fn fresh(case: &Case, case_json: &str, mode: &str, payload: Option<&[u8]>) -> Result<Value> {
+  let output =
+    child(case.timeout_seconds, &[mode, case_json], payload).map_err(|error| match error {
+      WorkerError::Timeout => format!("{mode} worker exceeded {} seconds", case.timeout_seconds),
+      WorkerError::Failed(error) => format!("{mode} worker failed: {error}"),
+    })?;
   Ok(output)
 }
 
@@ -156,8 +161,13 @@ fn samples<T>(case: &Case, mut operation: impl FnMut() -> Result<T>) -> Result<V
     .collect()
 }
 
-fn measurement(case: &Case, dataset: &Dataset, run: usize, phase: &str) -> Result<Value> {
-  let input = Input::new(dataset)?;
+fn measurement(
+  case: &Case,
+  case_json: &str,
+  dataset: &Dataset,
+  run: usize,
+  phase: &str,
+) -> Result<Value> {
   let comparison = if case.workload.uncertainty.is_some() && case.workload.mcmc.is_none() {
     "scalar-process-different-public-work"
   } else {
@@ -165,20 +175,27 @@ fn measurement(case: &Case, dataset: &Dataset, run: usize, phase: &str) -> Resul
   };
   let times = if case.workload.kind == Kind::Evaluation {
     match phase {
-      "evaluation-input-conversion" => measure(case, || Input::new(dataset))?,
-      "evaluation-plan" => measure(case, || evaluation::plan(case, &input))?,
-      "evaluation-point" => measure(case, || evaluation::evaluate(case, &input, false))?,
-      "evaluation-intervals" => measure(case, || evaluation::evaluate(case, &input, true))?,
+      "evaluation-input-conversion" => measure(case, || dataset.history())?,
+      "evaluation-plan" => measure(case, || evaluation::plan(case, &dataset.history()?.columns))?,
+      "evaluation-point" => measure(case, || {
+        evaluation::evaluate(case, &dataset.history()?, false)
+      })?,
+      "evaluation-intervals" => measure(case, || {
+        evaluation::evaluate(case, &dataset.history()?, true)
+      })?,
       "evaluation-metrics" | "evaluation-metrics-monthly" => {
-        let rows = evaluation::evaluate(case, &input, false)?;
+        let rows = evaluation::evaluate(case, &dataset.history()?, false)?;
         measure(case, || {
           evaluation::metrics(&rows, &case.workload, phase == "evaluation-metrics-monthly")
         })?
       }
-      "cold-first-evaluation" => samples(case, || fresh(case, "--cold-evaluation", None))?,
+      "cold-first-evaluation" => {
+        samples(case, || fresh(case, case_json, "--cold-evaluation", None))?
+      }
       _ => return Err(format!("unsupported evaluation phase {phase}").into()),
     }
   } else {
+    let input = Input::new(dataset)?;
     let model = input.fit(&case.workload)?;
     black_box(model.predict(&input.future.rows())?);
     let encoded = serde_json::to_vec(&model)?;
@@ -193,14 +210,14 @@ fn measurement(case: &Case, dataset: &Dataset, run: usize, phase: &str) -> Resul
       "warm-predict" => measure(case, || Ok(model.predict(&input.future.rows())?))?,
       "warm-fit-predict" => measure(case, || fit_predict(&input))?,
       "warm-fit-predict-with-conversion" => measure(case, || fit_predict(&Input::new(dataset)?))?,
-      "cold-first-forecast" => samples(case, || fresh(case, "--cold", None))?,
+      "cold-first-forecast" => samples(case, || fresh(case, case_json, "--cold", None))?,
       "model-json-encode" => measure(case, || Ok(serde_json::to_vec(&model)?))?,
       "model-json-decode" => measure(case, || {
         Ok(serde_json::from_slice::<FittedProphet>(&encoded)?)
       })?,
-      "fresh-process-restored-predict" => {
-        samples(case, || fresh(case, "--restored", Some(&encoded)))?
-      }
+      "fresh-process-restored-predict" => samples(case, || {
+        fresh(case, case_json, "--restored", Some(&encoded))
+      })?,
       "warm-uncertainty" => {
         let controls = case
           .workload
@@ -211,9 +228,11 @@ fn measurement(case: &Case, dataset: &Dataset, run: usize, phase: &str) -> Resul
           Ok(model.predict_with_intervals(&input.future.rows(), controls.into())?)
         })?
       }
-      "cold-first-uncertainty" => samples(case, || fresh(case, "--cold-uncertainty", None))?,
+      "cold-first-uncertainty" => {
+        samples(case, || fresh(case, case_json, "--cold-uncertainty", None))?
+      }
       "fresh-process-restored-uncertainty" => samples(case, || {
-        fresh(case, "--restored-uncertainty", Some(&encoded))
+        fresh(case, case_json, "--restored-uncertainty", Some(&encoded))
       })?,
       "warm-anomalies" => measure(case, || {
         projection::anomalies(&input.fit(&case.workload)?, case, &input)
@@ -246,20 +265,26 @@ fn proc_status(path: &str, field: &str) -> Option<String> {
     .map(|value| value.trim().to_owned())
 }
 
-fn worker(case: &Case, dataset: &Dataset, run: usize, stage: &str) -> Result<Value> {
+fn worker(
+  case: &Case,
+  case_json: &str,
+  dataset: &Dataset,
+  run: usize,
+  stage: &str,
+) -> Result<Value> {
   let mut output = json!({ "measurements": [] });
   if stage != "timing" {
     output["correctness"] = if case.workload.kind == Kind::Evaluation {
       evaluation::correctness(case, dataset, run)?
     } else {
-      projection::correctness(case, dataset, run)?
+      projection::correctness(case, case_json, dataset, run)?
     };
   }
   if stage != "correctness" {
     let measurements = case
       .phases
       .iter()
-      .map(|phase| measurement(case, dataset, run, phase))
+      .map(|phase| measurement(case, case_json, dataset, run, phase))
       .collect::<Result<Vec<_>>>()?;
     output["measurements"] = json!(measurements);
   }
@@ -343,7 +368,8 @@ fn coordinate() -> Result<()> {
   let requested = env::var("BENCHMARK_CASE_IDS").unwrap_or_default();
   let mut measurements = Vec::new();
 
-  for case in input::cases()? {
+  for declaration in input::cases()? {
+    let case: Case = serde_json::from_str(declaration.get())?;
     if !requested.trim().is_empty() && !requested.split(',').any(|id| id.trim() == case.id) {
       continue;
     }
@@ -359,8 +385,8 @@ fn coordinate() -> Result<()> {
 
     for run in 0..case.independent_runs {
       let output = child(
-        &case,
-        &["--worker", &case.id, &run.to_string(), &stage],
+        case.timeout_seconds,
+        &["--worker", declaration.get(), &run.to_string(), &stage],
         None,
       );
       match output {
@@ -420,14 +446,12 @@ fn differential_case(case: &DifferentialCase) -> Value {
   let failure = |stage, error: Box<dyn std::error::Error>| {
     let model_error = error.downcast_ref::<ProphetError>();
     let rejected = match model_error {
-      Some(ProphetError::Fit(error)) => matches!(
-        error,
-        PiecewiseMapError::InsufficientObservations
-          | PiecewiseMapError::InvalidObservation
-          | PiecewiseMapError::InvalidConfiguration
-          | PiecewiseMapError::ZeroTimeRange
-      ),
-      Some(ProphetError::Predict(_) | ProphetError::Sampling(_) | ProphetError::Intervals(_))
+      Some(
+        ProphetError::Fit(_)
+        | ProphetError::Predict(_)
+        | ProphetError::Sampling(_)
+        | ProphetError::Intervals(_),
+      )
       | None => false,
       Some(_) => true,
     };
@@ -465,12 +489,49 @@ fn differential_case(case: &DifferentialCase) -> Value {
 }
 
 fn differential() -> Result<()> {
+  #[derive(Deserialize)]
+  struct CaseId<'a> {
+    id: &'a str,
+  }
+
+  let timeout_seconds = env::var("DIFFERENTIAL_CASE_TIMEOUT_SECONDS")
+    .unwrap_or_else(|_| "300".into())
+    .parse::<u64>()?;
+  ensure(
+    timeout_seconds > 0,
+    "differential case timeout must be positive",
+  )?;
+
   let root = env_path("DIFFERENTIAL_RUN_DIRECTORY", "/results");
-  let cases: Vec<DifferentialCase> = serde_json::from_reader(File::open(root.join("cases.json"))?)?;
+  let cases: Vec<Box<RawValue>> =
+    serde_json::from_reader(BufReader::new(File::open(root.join("cases.json"))?))?;
   let mut output = BufWriter::new(File::create(root.join("prophet-rs.jsonl"))?);
 
   for (index, case) in cases.iter().enumerate() {
-    let outcome = differential_case(case);
+    let CaseId { id } = serde_json::from_str(case.get())?;
+    let start = Instant::now();
+    let outcome = match child(
+      timeout_seconds,
+      &["--differential-worker"],
+      Some(case.get().as_bytes()),
+    ) {
+      Ok(outcome) => outcome,
+      Err(error) => {
+        let (kind, message) = match error {
+          WorkerError::Timeout => (
+            "CaseTimeout",
+            format!("Case exceeded {timeout_seconds} seconds"),
+          ),
+          WorkerError::Failed(message) => ("WorkerFailure", message),
+        };
+        json!({
+          "caseId": id, "status": "failed", "stage": "fit", "error": kind,
+          "message": message.chars().take(500).collect::<String>(),
+          "seconds": start.elapsed().as_secs_f64(),
+        })
+      }
+    };
+
     serde_json::to_writer(&mut output, &outcome)?;
     writeln!(output)?;
     output.flush()?;
@@ -478,7 +539,7 @@ fn differential() -> Result<()> {
       "prophet-rs {}/{} {} {} {:.2}s",
       index + 1,
       cases.len(),
-      case.id,
+      id,
       outcome["status"].as_str().unwrap_or("unknown"),
       outcome["seconds"].as_f64().unwrap_or_default()
     );
@@ -487,14 +548,14 @@ fn differential() -> Result<()> {
 }
 
 fn process_phase(case: &Case, dataset: &Dataset, mode: &str) -> Result<Value> {
-  let input = Input::new(dataset)?;
   if mode == "--cold-evaluation" {
-    black_box(evaluation::evaluate(case, &input, false)?);
+    black_box(evaluation::evaluate(case, &dataset.history()?, false)?);
     return Ok(json!({ "status": "passed" }));
   }
 
+  let input = Input::new(dataset)?;
   let model = if mode.contains("restored") {
-    serde_json::from_reader(io::stdin().lock())?
+    serde_json::from_reader(BufReader::new(io::stdin().lock()))?
   } else {
     input.fit(&case.workload)?
   };
@@ -535,23 +596,26 @@ fn execute() -> Result<()> {
   };
   match mode {
     "--differential" => return differential(),
+    "--differential-worker" => {
+      let case = serde_json::from_reader(BufReader::new(io::stdin().lock()))?;
+      println!("{PROTOCOL}{}", differential_case(&case));
+      return Ok(());
+    }
     "--metric-parity" => {
-      let request = serde_json::from_reader(io::stdin().lock())?;
+      let request = serde_json::from_reader(BufReader::new(io::stdin().lock()))?;
       println!("{}", json!(evaluation::metric_parity(request)?));
       return Ok(());
     }
     _ => {}
   }
 
-  let id = args.get(1).ok_or("missing worker case ID")?;
-  let case = input::cases()?
-    .into_iter()
-    .find(|case| case.id == *id)
-    .ok_or("unknown worker case")?;
+  let case_json = args.get(1).ok_or("missing worker case declaration")?;
+  let case = serde_json::from_str(case_json)?;
   let dataset = input::dataset(&case)?;
   let result = match mode {
     "--worker" => worker(
       &case,
+      case_json,
       &dataset,
       args.get(2).ok_or("missing run index")?.parse()?,
       args.get(3).ok_or("missing stage")?,

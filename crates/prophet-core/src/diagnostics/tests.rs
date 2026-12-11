@@ -324,6 +324,21 @@ fn cutoff_defaults_round_half_milliseconds_up() {
 }
 
 #[test]
+fn rejects_a_period_in_days_when_it_produces_too_many_millisecond_cutoffs() {
+  let dates = [0, 10 * DAY_MS, 20 * DAY_MS];
+  assert_eq!(
+    generate_cutoffs(&dates, 10 * DAY_MS, 0, 7),
+    Err(Error::TooManyCutoffs)
+  );
+
+  // A large gap skips cutoffs that have no assessment rows.
+  assert_eq!(
+    generate_cutoffs(&[0, 20 * DAY_MS], 1, 0, 1),
+    Ok(vec![20 * DAY_MS - 1])
+  );
+}
+
+#[test]
 fn rejects_invalid_cutoff_generation_inputs() {
   let dates = [0, 3, 5];
   for (dates, horizon, initial, period, expected) in [

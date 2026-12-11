@@ -121,16 +121,19 @@ pub enum NutsError {
 
 /// Run `chains` independent chains from the same initial state, as CmdStan does for Prophet.
 ///
-/// Chain `c` draws from the seed's stream advanced by `c` jumps of 2^64 outputs. `evaluate`
-/// returns the sampling density, Jacobians included. A `NonFiniteResult` from it, or a
-/// non-finite value or gradient, rejects the state, as Stan's domain errors do.
-pub fn sample_nuts(
+/// Chain `c` draws from the seed's stream advanced by `c` jumps of 2^64 outputs. Each chain
+/// gets its own evaluator for the sampling density, including Jacobians. A `NonFiniteResult`,
+/// a non-finite value or a non-finite gradient rejects the state, as Stan's domain errors do.
+pub fn sample_nuts<F>(
   initial: &[f64],
   chains: usize,
   seed: u32,
   settings: NutsSettings,
-  evaluate: impl Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>,
-) -> Result<Vec<NutsChain>, NutsError> {
+  make_evaluator: impl Fn() -> Result<F, MapObjectiveError> + Sync,
+) -> Result<Vec<NutsChain>, NutsError>
+where
+  F: Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>,
+{
   if chains == 0
     || initial.is_empty()
     || initial.iter().any(|value| !value.is_finite())
@@ -140,14 +143,71 @@ pub fn sample_nuts(
   }
 
   let mut rng = SimulationRng::new(seed);
-
-  (0..chains)
+  let streams: Vec<_> = (0..chains)
     .map(|_| {
-      let chain = run_chain(initial, settings, rng.clone(), &evaluate);
+      let stream = rng.clone();
       rng.jump();
-      chain
+      stream
     })
-    .collect()
+    .collect();
+  let run = |stream| {
+    let evaluate = make_evaluator().map_err(NutsError::Objective)?;
+
+    run_chain(initial, settings, stream, &evaluate)
+  };
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    if threads.min(chains) > 1 {
+      return run_parallel_chains(&streams, threads, run);
+    }
+  }
+
+  streams.into_iter().map(run).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_parallel_chains(
+  streams: &[SimulationRng],
+  threads: usize,
+  run: impl Fn(SimulationRng) -> Result<NutsChain, NutsError> + Sync,
+) -> Result<Vec<NutsChain>, NutsError> {
+  let worker_size = streams.len().div_ceil(threads);
+  let run_chunk = &|chunk: &[SimulationRng]| {
+    chunk
+      .iter()
+      .cloned()
+      .map(&run)
+      .collect::<Result<Vec<_>, _>>()
+  };
+
+  std::thread::scope(|scope| {
+    let mut pending = streams;
+    let mut workers = Vec::new();
+
+    while pending.len() > worker_size {
+      let (chunk, remainder) = pending.split_at(worker_size);
+      let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || run_chunk(chunk))
+      else {
+        break;
+      };
+      workers.push(worker);
+      pending = remainder;
+    }
+
+    // If spawning failed, finish the started workers before running the rest on this thread.
+    let local = (pending.len() <= worker_size).then(|| run_chunk(pending));
+    let completed: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+
+    let mut chains = Vec::with_capacity(streams.len());
+    for result in completed {
+      chains.extend(result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?);
+    }
+    chains.extend(local.unwrap_or_else(|| run_chunk(pending))?);
+
+    Ok(chains)
+  })
 }
 
 /// A phase-space state: position, momentum, potential gradient and potential.

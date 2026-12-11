@@ -9,7 +9,7 @@ The forecasting code was extracted from
 - [prophet-holidays](crates/prophet-holidays/README.md) adds offline country calendars.
 
 ```sh
-cargo test --workspace
+cargo test --workspace --all-features
 ```
 
 Tests check results against Python Prophet 1.4.0 using the reference data in

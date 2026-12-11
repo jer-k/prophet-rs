@@ -7,7 +7,7 @@
 use crate::additional_features::{
   AdditionalFeatureLayoutView, FeatureMatrixView, SeasonalityMaskView,
 };
-use crate::map_objective::{StanFlatObjective, StanLinearObjective};
+use crate::map_objective::{MapObjectiveError, StanFlatObjective, StanLinearObjective};
 use crate::mixed_map::{
   ComponentMode, MixedFitInput, MixedMapModel, MixedTrendInput, MixedTrendModel, PreparedMixedFit,
   normalized_changepoints, prepare_mixed_fit,
@@ -17,6 +17,7 @@ use crate::seasonality::SeasonalitySpec;
 use crate::stan::linear_optimizer::{StanMapObjective, WarmStart, initial_state};
 use crate::stan::mcmc_diagnostics::convergence_diagnostics;
 use crate::stan::nuts::{NutsChain, NutsError, NutsSettings, sample_nuts};
+use crate::stan::optimizer::LogDensityEvaluation;
 use crate::target_scaling::{ScalingMode, TargetScaling};
 
 /// Most chains one fit may run.
@@ -195,7 +196,9 @@ pub fn fit_mixed_mcmc(
       )
       .map_err(map_objective_error)?;
 
-      sample_posterior(&objective, settings, warm_start, width, restore)?
+      sample_posterior(&objective, settings, warm_start, width, restore, || {
+        Ok(|state: &[f64]| objective.evaluate_posterior(state))
+      })?
     }
     MixedTrendInput::Flat { changepoints } => {
       let objective = StanFlatObjective::new(
@@ -208,7 +211,9 @@ pub fn fit_mixed_mcmc(
       )
       .map_err(map_objective_error)?;
 
-      sample_posterior(&objective, settings, warm_start, width, restore)?
+      sample_posterior(&objective, settings, warm_start, width, restore, || {
+        Ok(|state: &[f64]| objective.evaluate_posterior(state))
+      })?
     }
   };
 
@@ -253,20 +258,28 @@ pub(crate) struct SampledPosterior {
 
 /// Run CmdStan's default sampler from Prophet's initialization or a warm start, restore each
 /// draw with `restore`, and pool the chains in Python's order.
-pub(crate) fn sample_posterior(
+pub(crate) fn sample_posterior<F>(
   objective: &impl StanMapObjective,
   settings: McmcSettings,
   warm_start: Option<&WarmStart>,
   width: usize,
   restore: impl Fn(&[f64], usize, &mut Vec<f64>) -> Result<(), McmcError>,
-) -> Result<SampledPosterior, McmcError> {
+  make_evaluator: impl Fn() -> Result<F, MapObjectiveError> + Sync,
+) -> Result<SampledPosterior, McmcError>
+where
+  F: Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>,
+{
   let nuts = NutsSettings::cmdstan(settings.warmup, settings.draws);
   let (initial, _) = initial_state(objective, warm_start);
   let sigma_index = objective.sigma_index();
 
-  let chains = sample_nuts(&initial, settings.chains, settings.seed, nuts, |state| {
-    objective.evaluate_posterior(state)
-  })
+  let chains = sample_nuts(
+    &initial,
+    settings.chains,
+    settings.seed,
+    nuts,
+    make_evaluator,
+  )
   .map_err(McmcError::Sampler)?;
 
   // Each chain's restored draws, chain-major, for diagnostics.

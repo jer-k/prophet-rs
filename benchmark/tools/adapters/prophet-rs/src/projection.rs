@@ -7,11 +7,11 @@ use prophet_core::prophet::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::input::{Case, Configuration, DAY_MS, Dataset, Input, sha256};
+use crate::input::{Case, Configuration, DAY_MS, Dataset, Input};
 use crate::{Result, ensure, fresh};
 
-const CALENDAR_MANIFEST: &[u8] =
-  include_bytes!("../../../../../crates/prophet-holidays/calendars/manifest.json");
+const CALENDAR_MANIFEST: &str =
+  include_str!("../../../../../crates/prophet-holidays/calendars/manifest.json");
 
 #[derive(Deserialize)]
 pub struct SavedModel {
@@ -443,7 +443,14 @@ impl SavedModel {
         .into_iter()
         .filter(|name| !names.iter().any(|(fitted, _)| *fitted == name))
         .collect();
-      metadata["calendarSnapshotId"] = json!(format!("sha256:{}", sha256(CALENDAR_MANIFEST)));
+      #[derive(Deserialize)]
+      #[serde(rename_all = "camelCase")]
+      struct CalendarManifest {
+        snapshot_id: String,
+      }
+
+      let manifest: CalendarManifest = serde_json::from_str(CALENDAR_MANIFEST)?;
+      metadata["calendarSnapshotId"] = json!(manifest.snapshot_id);
       metadata["countryHolidays"] = json!({
         "country": country.country, "coverage": country.coverage,
         "priorScale": options.holidays_prior_scale,
@@ -485,13 +492,6 @@ impl SavedModel {
       }
     }
     Ok(quality)
-  }
-
-  pub fn path_count(&self, samples: usize) -> usize {
-    self
-      .posterior
-      .as_ref()
-      .map_or(samples, |p| samples.div_ceil(p.count) * p.count)
   }
 }
 
@@ -616,7 +616,7 @@ fn restoration_difference(expected: &[Point], actual: &[Point]) -> Result<f64> {
   )
 }
 
-pub fn correctness(case: &Case, dataset: &Dataset, run: usize) -> Result<Value> {
+pub fn correctness(case: &Case, case_json: &str, dataset: &Dataset, run: usize) -> Result<Value> {
   let input = Input::new(dataset)?;
   let options = case.workload.options(&input.history.timestamps)?;
   let model = options.fit(&input.history.rows(), &input.values)?;
@@ -651,8 +651,12 @@ pub fn correctness(case: &Case, dataset: &Dataset, run: usize) -> Result<Value> 
     .ok_or("missing persistence tolerance")?
     .persistence
     .absolute;
-  let fresh_points: Vec<Point> =
-    serde_json::from_value(fresh(case, "--verify-restored", Some(&serialized))?)?;
+  let fresh_points: Vec<Point> = serde_json::from_value(fresh(
+    case,
+    case_json,
+    "--verify-restored",
+    Some(&serialized),
+  )?)?;
   let fresh_error = restoration_difference(&points, &fresh_points)?;
   ensure(
     fresh_error <= tolerance,
@@ -680,6 +684,7 @@ pub fn correctness(case: &Case, dataset: &Dataset, run: usize) -> Result<Value> 
     let bounds = sample(&model)?;
     let fresh_bounds: Vec<Bounds> = serde_json::from_value(fresh(
       case,
+      case_json,
       "--verify-restored-uncertainty",
       Some(&serialized),
     )?)?;
@@ -688,18 +693,25 @@ pub fn correctness(case: &Case, dataset: &Dataset, run: usize) -> Result<Value> 
       "uncertainty replay differs from the fitted model",
     )?;
     if case.workload.anomalies.is_some() {
-      let expected = flagged(&bounds, &input);
       let actual = anomalies(&input.fit(&case.workload)?, case, &input)?;
-      ensure(
-        actual == expected,
-        "anomaly flags differ from strict exceedance of value intervals",
-      )?;
+      let mut flags = actual.iter().peekable();
+      for (index, (&observed, bounds)) in input.values.iter().zip(&bounds).enumerate() {
+        let expected = json!({
+          "index": index, "timestamp": input.history.timestamps[index], "actual": observed,
+        });
+        let flagged = flags.next_if(|flag| **flag == expected).is_some();
+        ensure(
+          flagged == !(bounds.value_lower..=bounds.value_upper).contains(&observed),
+          "anomaly flags differ from strict exceedance of value intervals",
+        )?;
+      }
+      ensure(flags.next().is_none(), "unexpected anomaly flags")?;
       evidence["anomalies"] =
         json!({ "rows": input.values.len(), "ownIntervals": "passed", "flagged": actual });
     }
     evidence["uncertainty"] = json!({
       "algorithm": "scalar-continuous-time", "output": "intervals", "rows": bounds.len(),
-      "samples": saved.path_count(controls.samples), "replay": "passed", "finite": "passed",
+      "replay": "passed", "finite": "passed",
       "intervals": bounds,
     });
   }

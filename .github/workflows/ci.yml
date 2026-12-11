@@ -41,11 +41,13 @@ jobs:
       - name: Lint
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p prophet-core --all-targets --locked -- -D warnings
           cargo clippy -p prophet-core --all-targets --features serde --locked -- -D warnings
 
       - name: Test
         run: |
-          cargo test --workspace --locked
+          cargo test --locked
+          cargo test -p prophet-rs-benchmark --locked
           cargo test -p prophet-core --features serde --locked
 
       - name: Check documentation

@@ -12,9 +12,9 @@ use crate::mixed_mcmc::{
   McmcDiagnostics, McmcError, McmcSettings, check_posterior_size, restore_features,
   sample_posterior,
 };
-use crate::piecewise_map::{MapFitSummary, MapTermination};
+use crate::piecewise_map::{MapFitSummary, MapTermination, map_objective_error};
 use crate::seasonality::SeasonalitySpec;
-use crate::stan::linear_optimizer::WarmStart;
+use crate::stan::linear_optimizer::{StanMapObjective, WarmStart};
 use crate::target_scaling::ScalingMode;
 
 /// A logistic posterior: its draws, their means as a point model, and sampler health.
@@ -74,7 +74,8 @@ pub fn fit_logistic_mcmc(
     changepoint_prior_scale,
     scaling_mode,
   )?;
-  let objective = prepared.objective(column_modes, changepoint_prior_scale)?;
+  let make_objective = || prepared.objective(column_modes, changepoint_prior_scale);
+  let objective = make_objective().map_err(map_objective_error)?;
   let scale = prepared.scaling.scale;
 
   // Python folds the private zero-time delta into the rate and leaves the offset unchanged.
@@ -98,7 +99,11 @@ pub fn fit_logistic_mcmc(
     Ok(())
   };
 
-  let posterior = sample_posterior(&objective, settings, warm_start, width, restore)?;
+  let posterior = sample_posterior(&objective, settings, warm_start, width, restore, || {
+    let objective = make_objective()?;
+
+    Ok(move |state: &[f64]| objective.evaluate_posterior(state))
+  })?;
   let means = &posterior.means;
   let coefficients = &means[3 + changepoint_count..];
 

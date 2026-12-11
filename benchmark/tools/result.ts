@@ -195,7 +195,7 @@ export const CorrectnessProjectionSchema = Schema.Struct({
       algorithm: NonEmptyString,
       output: Schema.Literals(["intervals", "samples"]),
       rows: NonNegativeInteger,
-      samples: PositiveInteger,
+      samples: Schema.optionalKey(PositiveInteger),
       replay: Schema.Literal("passed"),
       // `streamed`: intervals past the sample-output budget, which has no draws to reduce.
       reduction: Schema.optionalKey(Schema.Literals(["passed", "streamed"])),

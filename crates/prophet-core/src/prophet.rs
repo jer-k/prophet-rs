@@ -63,6 +63,8 @@ pub enum Growth {
 }
 
 /// How a built-in seasonality is chosen.
+///
+/// `On` and `Order` replace a custom seasonality of the same name, while `Auto` keeps it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BuiltIn {
@@ -499,6 +501,7 @@ pub struct Prophet {
   pub yearly: BuiltIn,
   pub weekly: BuiltIn,
   pub daily: BuiltIn,
+  /// For a custom seasonality with a built-in name, `On` and `Order` replace it, while `Auto` keeps it.
   pub seasonalities: Vec<Seasonality>,
   pub seasonality_mode: ComponentMode,
   pub seasonality_prior_scale: f64,

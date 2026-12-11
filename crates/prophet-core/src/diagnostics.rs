@@ -11,6 +11,8 @@ use crate::prophet::{
 mod metrics;
 pub use metrics::{HorizonUnit, PerformanceMetrics, performance_metrics};
 
+const MAX_GENERATED_CUTOFFS: usize = 100_000;
+
 /// Settings for refitting and assessing the model at historical cutoffs.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -30,6 +32,7 @@ pub struct CrossValidation {
 }
 
 impl CrossValidation {
+  /// Folds use the scaling in these options, which defaults to `AbsMax` as in Python Prophet.
   #[must_use]
   pub fn new(horizon_ms: i64) -> Self {
     Self {
@@ -65,6 +68,8 @@ pub enum Error {
   InvalidInitial,
   HorizonExceedsHistory,
   InsufficientInitialHistory,
+  TooManyCutoffs,
+  AllocationFailed,
   EmptyCutoffs,
   CutoffTooEarly(i64),
   CutoffTooLate(i64),
@@ -89,6 +94,11 @@ impl fmt::Display for Error {
       Self::InsufficientInitialHistory => {
         f.write_str("history does not cover the initial window and forecast horizon")
       }
+      Self::TooManyCutoffs => write!(
+        f,
+        "more than {MAX_GENERATED_CUTOFFS} generated cutoffs; increase the period in milliseconds"
+      ),
+      Self::AllocationFailed => f.write_str("could not allocate the generated cutoffs"),
       Self::EmptyCutoffs => f.write_str("at least one explicit cutoff is required"),
       Self::CutoffTooEarly(cutoff) => write!(
         f,
@@ -129,13 +139,19 @@ impl std::error::Error for Error {
 
 /// Generate cutoffs in increasing order, moving back by `period_ms` from the last date
 /// minus the horizon. Cutoffs in gaps are shifted back to reach an observation.
+///
+/// Generation is limited to 100,000 cutoffs and returns [`Error::TooManyCutoffs`] beyond that.
 pub fn generate_cutoffs(
   timestamps: &[i64],
   horizon_ms: i64,
   initial_ms: i64,
   period_ms: i64,
 ) -> Result<Vec<i64>, Error> {
-  let mut sorted = timestamps.to_vec();
+  let mut sorted = Vec::new();
+  sorted
+    .try_reserve_exact(timestamps.len())
+    .map_err(|_| Error::AllocationFailed)?;
+  sorted.extend_from_slice(timestamps);
   sorted.sort_unstable();
 
   generate_sorted_cutoffs(&sorted, horizon_ms, i128::from(initial_ms), period_ms)
@@ -170,6 +186,13 @@ fn generate_sorted_cutoffs(
   let boundary = first + initial_ms;
   let mut cutoffs = Vec::new();
   while cutoff >= boundary {
+    if cutoffs.len() == MAX_GENERATED_CUTOFFS {
+      return Err(Error::TooManyCutoffs);
+    }
+    cutoffs
+      .try_reserve(1)
+      .map_err(|_| Error::AllocationFailed)?;
+
     // Every retained cutoff is within the history's timestamp range.
     cutoffs.push(cutoff as i64);
     cutoff -= i128::from(period_ms);
@@ -195,6 +218,7 @@ fn generate_sorted_cutoffs(
 /// Refit on each cutoff's history and predict observations within its horizon.
 ///
 /// NaN targets are omitted. Within a fold, predictions are in timestamp order.
+/// Folds use the scaling in `options`, which defaults to `AbsMax` as in Python Prophet.
 ///
 /// ```
 /// use prophet_core::diagnostics::{CrossValidation, cross_validate};

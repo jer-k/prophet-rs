@@ -49,7 +49,8 @@ columns and binary training/future activations. Exact observed/estimated suffixe
 future-only names are retained. Grouped effects and fresh-process persistence gate timing.
 Country fit phases include `prophet_holidays::country_holidays`, which selects the names seen
 in training years and supplies their dates from the bundled snapshot. Warm and restored
-prediction use the fitted dates. Explicit controls use independently generated dates from the
+prediction use the fitted dates. The report verifies the bundled manifest's declared snapshot ID.
+Explicit controls use independently generated dates from the
 same provider for the represented years. Model sizes count bytes of public JSON.
 
 ## Uncertainty
@@ -78,8 +79,9 @@ computes every component's range over the draws, which Rust's `predict` leaves t
 Each case also simulates 80% intervals, which both libraries derive from `ceil(samples / draws)`
 futures for every draw, with Python's `vectorized=False` path. The report gates:
 
-- **Draws.** Both libraries keep `chains × (samples // 2)` draws, and both run
-  `ceil(samples / draws) × draws` futures. The gate derives these counts from the declaration.
+- **Draws.** The gate checks that both libraries keep `chains × (samples // 2)` draws.
+  It checks the path count on Python's sample output. The Rust interval API returns bounds
+  without exposing the number of paths used.
 - **Posterior means.** Forecasts, trends, components and regressor coefficients are posterior
   means, whose Monte Carlo error shrinks with the posterior's spread. Each may differ by the case's
   `pointWidthFraction` (0.15) of the narrowest value interval either library reports in any run.
@@ -111,21 +113,23 @@ because simulated trend changes start after the history.
 
 ## Diagnostics
 
-Point and interval evaluation measure sequential public cross-validation. Both fit each
-training prefix using its own target scale. Python first fits a full-history model outside
-the measured CV call and uses vectorized intervals. Rust uses the public `cross_validate`
-operation and scalar intervals. The gate checks fold, row and actual identities, point
-agreement, and finite, ordered interval bounds.
+The evaluation plan, point and interval timings include adapter input conversion. Both
+cross-validation APIs fit each training prefix using its own target scale. Python's timing
+also includes the full-history fit required by its public API. Python uses vectorized
+intervals and Rust uses scalar intervals. The gate checks fold, row and actual identities,
+point agreement, and finite, ordered interval bounds.
 
 `evaluation-metrics` and `evaluation-metrics-monthly` time built-in metrics on precomputed CV
-rows. For metric parity, the report sends Python's rows to Rust in the order Python's horizon
-sort produced and compares the shared built-in metric values exactly for each horizon unit.
+rows. Python requests MAE, RMSE, SMAPE and MAPE. Rust's public metric operation also calculates
+MSE and MDAPE. For metric parity, the report sends Python's rows to Rust in the order Python's
+horizon sort produced and compares MAE, RMSE, SMAPE and MDAPE exactly for each horizon unit.
 
 ## Timing, memory and provenance
 
 The Rust adapter measures the documented public API from a locked release build.
 Rust uses `std::time::Instant` and Python uses `perf_counter_ns`. Fresh-process timings include
-process startup and protocol output. Each independent run has its own process.
+process startup and protocol output. Each independent run has its own process. Fresh Rust
+workers receive one case declaration.
 
 Raw repetitions retain independent-run identities. Reports aggregate medians, p90, extrema and
 counts; small samples do not establish stable tails. Absolute timings are descriptive, with no

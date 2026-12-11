@@ -2,6 +2,7 @@ use crate::additional_features::{
   AdditionalFeatureLayoutView, FeatureMatrixView, SeasonalityMaskView,
 };
 use crate::fourier::{checked_element_count, coefficient_count};
+use crate::map_objective::MapObjectiveError;
 use crate::mixed_map::{
   ComponentMode, feature_priors, make_combined_features, validate_component_modes,
 };
@@ -233,7 +234,7 @@ impl PreparedLogisticFit {
     &'a self,
     column_modes: &'a [ComponentMode],
     changepoint_prior_scale: f64,
-  ) -> Result<StanLogisticObjective<'a>, PiecewiseMapError> {
+  ) -> Result<StanLogisticObjective<'a>, MapObjectiveError> {
     StanLogisticObjective::new(
       &self.target,
       &self.capacities,
@@ -244,7 +245,6 @@ impl PreparedLogisticFit {
       column_modes,
       changepoint_prior_scale,
     )
-    .map_err(map_objective_error)
   }
 }
 
@@ -352,7 +352,8 @@ pub fn fit_logistic_map(
     scaling_mode,
   )?;
   let fit = prepared
-    .objective(column_modes, changepoint_prior_scale)?
+    .objective(column_modes, changepoint_prior_scale)
+    .map_err(map_objective_error)?
     .fit_model(options)
     .map_err(PiecewiseMapError::Optimizer)?;
   let scaling = prepared.scaling;

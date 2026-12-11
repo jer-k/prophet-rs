@@ -1,4 +1,6 @@
-use super::{MetricAdaptation, NutsChain, NutsError, NutsSettings, sample_nuts};
+use super::{
+  MetricAdaptation, NutsChain, NutsError, NutsSettings, sample_nuts as sample_nuts_with,
+};
 use crate::map_objective::{MapObjectiveError, StanLinearObjective};
 use crate::mixed_map::ComponentMode;
 use crate::stan::linear_optimizer::{LinearOptimizerOptions, StanMapObjective};
@@ -7,8 +9,18 @@ use crate::stan::optimizer::LogDensityEvaluation;
 
 type Density = Result<LogDensityEvaluation, MapObjectiveError>;
 
+fn sample_nuts(
+  initial: &[f64],
+  chains: usize,
+  seed: u32,
+  settings: NutsSettings,
+  evaluate: impl Fn(&[f64]) -> Density + Sync,
+) -> Result<Vec<NutsChain>, NutsError> {
+  sample_nuts_with(initial, chains, seed, settings, || Ok(&evaluate))
+}
+
 /// Independent normals with the given scales.
-fn normals(scales: &[f64]) -> impl Fn(&[f64]) -> Density + '_ {
+fn normals(scales: &[f64]) -> impl Fn(&[f64]) -> Density + Sync + '_ {
   move |q| {
     Ok(LogDensityEvaluation {
       value: q
@@ -294,6 +306,56 @@ fn chains_are_reproducible_and_independent() {
   assert_ne!(first[0].draws, run(1, 43).unwrap()[0].draws);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_chains_preserve_draw_order_and_the_first_error() {
+  use super::{run_chain, run_parallel_chains};
+  use crate::simulation_rng::SimulationRng;
+
+  let streams: Vec<_> = (0..5).map(SimulationRng::new).collect();
+  let initial = [0.3, -0.2];
+  let settings = NutsSettings::cmdstan(20, 20);
+  let density = normals(&[1.0, 2.0]);
+  let run = |stream| run_chain(&initial, settings, stream, &density);
+
+  let sequential = streams
+    .iter()
+    .cloned()
+    .map(run)
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+  let parallel = run_parallel_chains(&streams, 3, run).unwrap();
+
+  assert_eq!(parallel, sequential);
+  for (before, after) in sequential.iter().zip(&parallel) {
+    assert!(
+      before
+        .draws
+        .iter()
+        .zip(&after.draws)
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+  }
+
+  let first_failure = streams[1].clone().uniform().to_bits();
+  let later_failure = streams[3].clone().uniform().to_bits();
+  let run = |stream: SimulationRng| {
+    let sample = stream.clone().uniform().to_bits();
+    if sample == first_failure {
+      return Err(NutsError::StepSizeCollapse);
+    }
+    if sample == later_failure {
+      return Err(NutsError::MetricOverflow);
+    }
+    run(stream)
+  };
+
+  assert_eq!(
+    run_parallel_chains(&streams, 3, run),
+    Err(NutsError::StepSizeCollapse)
+  );
+}
+
 #[test]
 fn rejects_invalid_settings_and_initial_states() {
   let density = normals(&[1.0]);
@@ -383,20 +445,22 @@ fn propagates_density_failures_and_stan_step_size_errors() {
 
   // Once the step underflows, a deterministic density accepts the unmoved state, so only a
   // density that rejects every later evaluation drives Stan's search to zero.
-  let evaluations = std::cell::Cell::new(0);
-  let rejects_after_start = |q: &[f64]| -> Density {
-    evaluations.set(evaluations.get() + 1);
-    if evaluations.get() == 1 {
-      Ok(LogDensityEvaluation {
-        value: -0.5 * q[0] * q[0],
-        gradient: vec![-q[0]],
-      })
-    } else {
-      Err(MapObjectiveError::NonFiniteResult)
-    }
+  let rejects_after_start = || {
+    let evaluations = std::cell::Cell::new(0);
+    Ok(move |q: &[f64]| -> Density {
+      evaluations.set(evaluations.get() + 1);
+      if evaluations.get() == 1 {
+        Ok(LogDensityEvaluation {
+          value: -0.5 * q[0] * q[0],
+          gradient: vec![-q[0]],
+        })
+      } else {
+        Err(MapObjectiveError::NonFiniteResult)
+      }
+    })
   };
   assert_eq!(
-    sample_nuts(&[0.0], 1, 0, valid, rejects_after_start),
+    sample_nuts_with(&[0.0], 1, 0, valid, rejects_after_start),
     Err(NutsError::StepSizeCollapse)
   );
 }

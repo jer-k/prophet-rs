@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::BufReader;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate};
@@ -350,6 +351,21 @@ impl Columns {
   }
 }
 
+pub struct History {
+  pub columns: Columns,
+  pub values: Vec<f64>,
+}
+
+impl Dataset {
+  pub fn history(&self) -> Result<History> {
+    let rows: Vec<_> = self.observations.iter().map(|row| &row.row).collect();
+    let columns = Columns::new(&rows)?;
+    let values = self.observations.iter().map(|row| row.value).collect();
+
+    Ok(History { columns, values })
+  }
+}
+
 pub struct Input {
   pub history: Columns,
   pub future: Columns,
@@ -358,17 +374,11 @@ pub struct Input {
 
 impl Input {
   pub fn new(dataset: &Dataset) -> Result<Self> {
-    let history = Columns::new(
-      &dataset
-        .observations
-        .iter()
-        .map(|row| &row.row)
-        .collect::<Vec<_>>(),
-    )?;
+    let History { columns, values } = dataset.history()?;
     let future = Columns::new(&dataset.prediction_rows.iter().collect::<Vec<_>>())?;
-    let values = dataset.observations.iter().map(|row| row.value).collect();
+
     Ok(Self {
-      history,
+      history: columns,
       future,
       values,
     })
@@ -530,12 +540,14 @@ pub fn sha256(bytes: &[u8]) -> String {
   format!("{:x}", Sha256::digest(bytes))
 }
 
-pub fn cases() -> Result<Vec<Case>> {
+pub fn cases() -> Result<Vec<Box<serde_json::value::RawValue>>> {
   let path = env_path(
     "BENCHMARK_CASES_PATH",
     "benchmark/cases/growth/linear/public-api.json",
   );
-  Ok(serde_json::from_reader(fs::File::open(path)?)?)
+  Ok(serde_json::from_reader(BufReader::new(fs::File::open(
+    path,
+  )?))?)
 }
 
 pub fn dataset(case: &Case) -> Result<Dataset> {
