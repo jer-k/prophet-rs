@@ -2,8 +2,8 @@
 //!
 //! As in Python, a holiday affects forecasts only under a name seen in the history.
 //! Many lunar holidays are renamed once their dates are estimates, usually from
-//! 2027: `Eid al-Fitr` becomes `Eid al-Fitr (estimated)`. A model trained through
-//! 2026 ignores the renamed dates.
+//! 2027: `Eid al-Fitr` becomes `Eid al-Fitr (estimated)`. A model ignores
+//! the renamed dates unless its history includes that name.
 //!
 //! Use the timestamps of the rows that participate in the fit. This crate
 //! selects country holiday names from the history years. Python can also retain
