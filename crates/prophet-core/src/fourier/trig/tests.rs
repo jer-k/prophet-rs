@@ -137,6 +137,13 @@ const CASES: &[(u64, u64, u64)] = &[
     0x3fe1_6dae_d76b_3527,
     0x3fea_d663_a8b1_99f0,
   ),
+  // Harmonic 5 of a one-second period at 2100-01-01 00:10 UTC, whose quadrant needs more
+  // than 32 bits in the fixed-point fallback.
+  (
+    0x423e_01f9_2227_eeb3,
+    0x3ee7_93ba_800c_4822,
+    0x3fef_ffff_fff7_507d,
+  ),
   // Harmonic 20 of a millisecond period at the end of 2200.
   (
     0x430a_0906_87df_dc0d,
