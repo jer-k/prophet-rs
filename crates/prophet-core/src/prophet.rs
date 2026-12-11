@@ -9,7 +9,7 @@ use std::fmt;
 use crate::additional_features::{
   AdditionalFeatureLayoutView, FeatureMatrixView, SeasonalityMaskView, unconditional_masks,
 };
-use crate::fourier::checked_element_count;
+use crate::fourier::{FourierError, checked_element_count};
 use crate::logistic_map::{LogisticMapModel, fit_logistic_map, predict_logistic_map};
 use crate::map_uncertainty::{
   PredictiveIntervals, SimulationError, SimulationOptions, SimulationRows, SimulationTrend,
@@ -38,6 +38,7 @@ mod tests;
 use posterior::Posterior;
 
 const DAY_MS: i64 = 86_400_000;
+const FEATURE_DELIMITER: &str = "_delim_";
 
 /// Prophet's fixed output columns before the named components.
 const FIXED_COLUMNS: usize = 4;
@@ -185,7 +186,7 @@ impl<'a> Rows<'a> {
   }
 
   /// One regressor's values, checked against the row count.
-  fn column(&self, name: &str) -> Result<&'a [f64], Error> {
+  fn column(&self, name: &str, order: Option<&[usize]>) -> Result<&'a [f64], Error> {
     let values = self
       .regressors
       .iter()
@@ -193,7 +194,9 @@ impl<'a> Rows<'a> {
       .map(|(_, values)| *values)
       .ok_or_else(|| Error::MissingRegressor(name.to_owned()))?;
 
-    self.check_column(name, values, || Error::InvalidRegressor(name.to_owned()))?;
+    self.check_column(name, values, order, || {
+      Error::InvalidRegressor(name.to_owned())
+    })?;
 
     Ok(values)
   }
@@ -202,11 +205,17 @@ impl<'a> Rows<'a> {
     &self,
     name: &str,
     values: &[f64],
+    order: Option<&[usize]>,
     invalid: impl FnOnce() -> Error,
   ) -> Result<(), Error> {
     self.check_length(name, values.len())?;
 
-    if values.iter().any(|value| !value.is_finite()) {
+    let has_invalid = match order {
+      Some(order) => order.iter().any(|&row| !values[row].is_finite()),
+      None => values.iter().any(|value| !value.is_finite()),
+    };
+
+    if has_invalid {
       return Err(invalid());
     }
 
@@ -238,14 +247,16 @@ impl<'a> Rows<'a> {
     Ok(())
   }
 
-  fn logistic_bounds(&self) -> Result<LogisticBounds<'a>, Error> {
+  fn logistic_bounds(&self, order: Option<&[usize]>) -> Result<LogisticBounds<'a>, Error> {
     let capacity = self.capacity.ok_or(Error::MissingCapacity)?;
-    self.check_column("capacity", capacity, || {
+    self.check_column("capacity", capacity, order, || {
       Error::InvalidLogisticColumn("capacity")
     })?;
 
     if let Some(floor) = self.floor {
-      self.check_column("floor", floor, || Error::InvalidLogisticColumn("floor"))?;
+      self.check_column("floor", floor, order, || {
+        Error::InvalidLogisticColumn("floor")
+      })?;
     }
 
     Ok(LogisticBounds {
@@ -286,8 +297,12 @@ pub enum Error {
   Sampling(McmcError),
   /// A holiday's window is inverted, or its days overflow.
   InvalidHoliday(String),
+  /// Entries of a holiday use different prior scales.
+  InconsistentHolidayPrior(String),
   /// Two components share a name.
   DuplicateName(String),
+  /// A component or condition name is reserved or contains `_delim_`.
+  InvalidName(String),
   Fit(PiecewiseMapError),
   Predict(PiecewiseMapPredictionError),
   Intervals(SimulationError),
@@ -317,7 +332,17 @@ impl fmt::Display for Error {
       }
       Self::Sampling(error) => f.write_str(posterior::error_message(*error)),
       Self::InvalidHoliday(name) => write!(f, "holiday `{name}` has an invalid date or window"),
+      Self::InconsistentHolidayPrior(name) => {
+        write!(
+          f,
+          "holiday `{name}` must use the same prior scale in every entry"
+        )
+      }
       Self::DuplicateName(name) => write!(f, "more than one component is named `{name}`"),
+      Self::InvalidName(name) if name.contains(FEATURE_DELIMITER) => {
+        write!(f, "name `{name}` cannot contain `{FEATURE_DELIMITER}`")
+      }
+      Self::InvalidName(name) => write!(f, "name `{name}` is reserved"),
       Self::Fit(error) => write!(f, "the model could not be fitted: {error:?}"),
       Self::Predict(error) => write!(f, "the forecast failed: {error:?}"),
       Self::Intervals(error) => write!(f, "the uncertainty intervals failed: {error:?}"),
@@ -370,6 +395,8 @@ pub struct Prophet {
   pub seasonality_mode: ComponentMode,
   pub seasonality_prior_scale: f64,
   pub holidays: Vec<Holiday>,
+  /// `None` takes the model's `seasonality_mode`.
+  pub holidays_mode: Option<ComponentMode>,
   pub holidays_prior_scale: f64,
   pub regressors: Vec<Regressor>,
   pub scaling: ScalingMode,
@@ -393,6 +420,7 @@ impl Default for Prophet {
       seasonality_mode: ComponentMode::Additive,
       seasonality_prior_scale: 10.0,
       holidays: vec![],
+      holidays_mode: None,
       holidays_prior_scale: 10.0,
       regressors: vec![],
       scaling: ScalingMode::AbsMax,
@@ -402,6 +430,7 @@ impl Default for Prophet {
 
 impl Prophet {
   /// Fit the model to one value per row. Rows may be in any order.
+  /// A NaN target marks a missing value and excludes its row from fitting.
   pub fn fit(&self, rows: &Rows<'_>, values: &[f64]) -> Result<FittedProphet, Error> {
     if self.sampling.is_some() && self.trend_half_life_days.is_some() {
       return Err(Error::SamplingWithTrendHalfLife);
@@ -416,35 +445,39 @@ impl Prophet {
 
     rows.check_length("values", values.len())?;
 
-    let mut order: Vec<usize> = (0..values.len()).collect();
+    let mut order: Vec<usize> = (0..values.len())
+      .filter(|&row| !values[row].is_nan())
+      .collect();
+    if order.len() < 2 {
+      return Err(Error::Fit(PiecewiseMapError::InsufficientObservations));
+    }
+
+    if values.iter().any(|value| value.is_infinite()) {
+      return Err(Error::Fit(PiecewiseMapError::InvalidObservation));
+    }
+
     order.sort_by_key(|&row| rows.timestamps[row]);
 
     let sorted: Vec<i64> = order.iter().map(|&row| rows.timestamps[row]).collect();
+    let seasonalities = self.resolve_seasonalities(&sorted);
+    self.validate_names(&seasonalities)?;
+
     let values: Vec<f64> = order.iter().map(|&row| values[row]).collect();
     let columns = self
       .regressors
       .iter()
       .map(|regressor| {
-        let column = rows.column(&regressor.name)?;
+        let column = rows.column(&regressor.name, Some(&order))?;
 
         Ok(order.iter().map(|&row| column[row]).collect())
       })
       .collect::<Result<Vec<Vec<f64>>, Error>>()?;
 
-    let seasonalities = self.resolve_seasonalities(&sorted);
     let features = self.resolve_features(&columns)?;
     let layout = Layout::new(&seasonalities, &features)?;
 
-    let mut names: Vec<&str> = layout.names.iter().map(String::as_str).collect();
-    names.sort_unstable();
-
-    if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
-      return Err(Error::DuplicateName(pair[0].to_owned()));
-    }
-
     let timestamps = as_numbers(&sorted);
     let changepoints = match &self.changepoints {
-      Changepoints::Automatic { count: 0, .. } => vec![],
       Changepoints::Automatic { count, range } => {
         resolve_automatic_changepoints(&timestamps, *count, *range).map_err(Error::Fit)?
       }
@@ -454,7 +487,9 @@ impl Prophet {
         as_numbers(&points)
       }
     };
-    let matrix = features.matrix(&sorted, &columns);
+    let matrix = features
+      .matrix(&sorted, &columns)
+      .map_err(|_| Error::Fit(PiecewiseMapError::SizeOverflow))?;
     let masks = layout.masks(rows, Some(&order))?;
     let sampling = self.sampling.map(|settings| posterior::Fit {
       settings,
@@ -469,7 +504,7 @@ impl Prophet {
 
     let (model, posterior) = match self.growth {
       Growth::Logistic => {
-        let bounds = rows.logistic_bounds()?;
+        let bounds = rows.logistic_bounds(Some(&order))?;
         let sort_column = |column: &[f64]| order.iter().map(|&row| column[row]).collect::<Vec<_>>();
         let capacity = sort_column(bounds.capacity);
         let floor = bounds.floor.map(sort_column);
@@ -578,7 +613,7 @@ impl Prophet {
     Ok(fitted)
   }
 
-  /// Custom seasonalities in order, then the enabled yearly, weekly and daily ones.
+  /// Custom seasonalities in order, with enabled built-ins replacing or following them.
   fn resolve_seasonalities(&self, sorted: &[i64]) -> Vec<ResolvedSeasonality> {
     let span = match sorted {
       [first, .., last] => last.abs_diff(*first),
@@ -597,25 +632,33 @@ impl Prophet {
       ("weekly", self.weekly, 7.0, 3, 14, Some(7)),
       ("daily", self.daily, 1.0, 4, 2, Some(1)),
     ] {
-      let custom = self.seasonalities.iter().any(|entry| entry.name == name);
+      let custom = seasonalities.iter().position(|entry| entry.name == name);
       let frequent =
         maximum_gap_days.is_none_or(|maximum| gap.is_some_and(|gap| gap < maximum * DAY_MS as u64));
       let fourier_order = match setting {
         BuiltIn::Off => continue,
-        BuiltIn::Auto if custom || span < minimum_days * DAY_MS as u64 || !frequent => continue,
+        BuiltIn::Auto if custom.is_some() || span < minimum_days * DAY_MS as u64 || !frequent => {
+          continue;
+        }
         BuiltIn::Auto | BuiltIn::On => default_order,
         BuiltIn::Order(0) => continue,
         BuiltIn::Order(order) => order,
       };
 
-      seasonalities.push(Seasonality {
+      let built_in = Seasonality {
         name: name.to_owned(),
         period_days,
         fourier_order,
         prior_scale: None,
         mode: None,
         condition: None,
-      });
+      };
+
+      if let Some(index) = custom {
+        seasonalities[index] = built_in;
+      } else {
+        seasonalities.push(built_in);
+      }
     }
 
     seasonalities
@@ -639,6 +682,8 @@ impl Prophet {
   fn resolve_features(&self, columns: &[Vec<f64>]) -> Result<Features, Error> {
     // Python sorts holiday columns by their `name_delim_+offset` strings.
     let mut holidays = BTreeMap::new();
+    let mut holiday_priors = BTreeMap::new();
+    let holiday_mode = self.holidays_mode.unwrap_or(self.seasonality_mode);
 
     for holiday in &self.holidays {
       let invalid = || Error::InvalidHoliday(holiday.name.clone());
@@ -647,24 +692,30 @@ impl Prophet {
         return Err(invalid());
       }
 
+      let prior_scale = holiday.prior_scale.unwrap_or(self.holidays_prior_scale);
+      if holiday_priors
+        .insert(holiday.name.as_str(), prior_scale)
+        .is_some_and(|previous| previous != prior_scale)
+      {
+        return Err(Error::InconsistentHolidayPrior(holiday.name.clone()));
+      }
+
       for offset in holiday.lower_window..=holiday.upper_window {
         let sign = if offset < 0 { '-' } else { '+' };
-        let key = format!("{}_delim_{sign}{}", holiday.name, offset.abs());
-        let days = holiday
-          .dates
-          .iter()
-          .map(|date| date.div_euclid(DAY_MS).checked_add(offset))
-          .collect::<Option<BTreeSet<_>>>()
-          .ok_or_else(invalid)?;
-        let column = HolidayColumn {
+        let key = format!("{}{FEATURE_DELIMITER}{sign}{}", holiday.name, offset.abs());
+        let column = holidays.entry(key).or_insert_with(|| HolidayColumn {
           name: holiday.name.clone(),
-          days,
-          prior_scale: holiday.prior_scale.unwrap_or(self.holidays_prior_scale),
-          mode: self.seasonality_mode,
-        };
+          days: BTreeSet::new(),
+          prior_scale,
+          mode: holiday_mode,
+        });
 
-        if holidays.insert(key, column).is_some() {
-          return Err(Error::DuplicateName(holiday.name.clone()));
+        for date in &holiday.dates {
+          let day = date
+            .div_euclid(DAY_MS)
+            .checked_add(offset)
+            .ok_or_else(invalid)?;
+          column.days.insert(day);
         }
       }
     }
@@ -691,6 +742,84 @@ impl Prophet {
       regressors,
     })
   }
+
+  fn validate_names(&self, seasonalities: &[ResolvedSeasonality]) -> Result<(), Error> {
+    let holidays: BTreeSet<_> = self
+      .holidays
+      .iter()
+      .map(|holiday| holiday.name.as_str())
+      .collect();
+    let mut names: Vec<_> = seasonalities
+      .iter()
+      .map(|seasonality| seasonality.name.as_str())
+      .chain(holidays.iter().copied())
+      .chain(
+        self
+          .regressors
+          .iter()
+          .map(|regressor| regressor.name.as_str()),
+      )
+      .collect();
+    names.sort_unstable();
+
+    if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+      return Err(Error::DuplicateName(pair[0].to_owned()));
+    }
+
+    for seasonality in &self.seasonalities {
+      if !matches!(seasonality.name.as_str(), "yearly" | "weekly" | "daily") {
+        validate_name(&seasonality.name)?;
+      }
+
+      if let Some(condition) = &seasonality.condition {
+        validate_name(condition)?;
+      }
+    }
+
+    for name in holidays.into_iter().chain(
+      self
+        .regressors
+        .iter()
+        .map(|regressor| regressor.name.as_str()),
+    ) {
+      validate_name(name)?;
+    }
+
+    Ok(())
+  }
+}
+
+/// Names reserved by Python Prophet for inputs and forecast columns.
+fn validate_name(name: &str) -> Result<(), Error> {
+  let base = name
+    .strip_suffix("_lower")
+    .or_else(|| name.strip_suffix("_upper"))
+    .unwrap_or(name);
+
+  if name.contains(FEATURE_DELIMITER)
+    || matches!(
+      name,
+      "ds" | "y" | "cap" | "floor" | "y_scaled" | "cap_scaled"
+    )
+    || matches!(
+      base,
+      "trend"
+        | "additive_terms"
+        | "daily"
+        | "weekly"
+        | "yearly"
+        | "holidays"
+        | "zeros"
+        | "extra_regressors_additive"
+        | "yhat"
+        | "extra_regressors_multiplicative"
+        | "multiplicative_terms"
+    )
+  {
+    return Err(Error::InvalidName(name.to_owned()));
+  }
+
+  Ok(())
 }
 
 /// A regressor's training mean and sample standard deviation, or `(0, 1)` to leave it alone.
@@ -754,9 +883,14 @@ struct Features {
 
 impl Features {
   /// Row-major holiday indicators followed by standardized regressors.
-  fn matrix<Column: AsRef<[f64]>>(&self, timestamps: &[i64], columns: &[Column]) -> Matrix {
+  fn matrix<Column: AsRef<[f64]>>(
+    &self,
+    timestamps: &[i64],
+    columns: &[Column],
+  ) -> Result<Matrix, FourierError> {
     let column_count = self.holidays.len() + self.regressors.len();
-    let mut values = vec![0.0; timestamps.len() * column_count];
+    let element_count = checked_element_count(timestamps.len(), column_count)?;
+    let mut values = vec![0.0; element_count];
 
     for (index, holiday) in self.holidays.iter().enumerate() {
       for (row, timestamp) in timestamps.iter().enumerate() {
@@ -773,11 +907,11 @@ impl Features {
       }
     }
 
-    Matrix {
+    Ok(Matrix {
       row_count: timestamps.len(),
       column_count,
       values,
-    }
+    })
   }
 }
 
@@ -895,7 +1029,7 @@ impl Layout {
 
   /// Build a binary column for each seasonality in fit or prediction order.
   fn masks(&self, rows: &Rows<'_>, order: Option<&[usize]>) -> Result<Masks, Error> {
-    let row_count = rows.timestamps.len();
+    let row_count = order.map_or(rows.timestamps.len(), <[usize]>::len);
     let component_count = self.seasonalities.len();
     let mut values = unconditional_masks(row_count, component_count)
       .map_err(|_| Error::Fit(PiecewiseMapError::SizeOverflow))?;
@@ -1022,6 +1156,10 @@ pub struct Intervals {
   pub yhat_upper: Vec<f64>,
   pub trend_lower: Vec<f64>,
   pub trend_upper: Vec<f64>,
+  /// Posterior bounds for the additive total. Absent for a MAP fit.
+  pub additive: Option<ComponentInterval>,
+  /// Posterior bounds for the multiplicative total. Absent for a MAP fit.
+  pub multiplicative: Option<ComponentInterval>,
   /// Posterior bounds for each seasonality, holiday and regressor. Empty for a MAP fit.
   pub components: Vec<ComponentInterval>,
 }
@@ -1051,6 +1189,8 @@ impl Intervals {
       trend_upper: bound(1),
       yhat_lower: bound(2),
       yhat_upper: bound(3),
+      additive: None,
+      multiplicative: None,
       components,
     }
   }
@@ -1084,9 +1224,12 @@ impl FittedProphet {
       .features
       .regressors
       .iter()
-      .map(|regressor| rows.column(&regressor.name))
+      .map(|regressor| rows.column(&regressor.name, None))
       .collect::<Result<Vec<_>, _>>()?;
-    let matrix = self.features.matrix(rows.timestamps, &columns);
+    let matrix = self
+      .features
+      .matrix(rows.timestamps, &columns)
+      .map_err(|_| Error::Predict(PiecewiseMapPredictionError::SizeOverflow))?;
     let masks = self.layout.masks(rows, None)?;
 
     Ok((matrix, masks))
@@ -1131,7 +1274,7 @@ impl FittedProphet {
         )
       }
       Model::Logistic(model) => {
-        let bounds = rows.logistic_bounds()?;
+        let bounds = rows.logistic_bounds(None)?;
         let compatible = match (model.scaling.floor_policy, bounds.floor) {
           (LogisticFloorPolicy::Implicit(floor), None) => {
             bounds.capacity.iter().all(|&capacity| capacity > floor)

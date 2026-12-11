@@ -151,15 +151,20 @@ pub fn fit_mixed_mcmc(
     scaling_mode,
   )?;
 
-  let feature_count = column_modes.len();
-  let width = draw_width(trend_input, feature_count).ok_or(McmcError::SamplingLimit)?;
-
-  check_posterior_size(settings, width)?;
-
   let prepared = match prepared {
     MixedFitInput::Prepared(prepared) => prepared,
-    MixedFitInput::Constant(model) => return Ok(constant_draw(model)),
+    MixedFitInput::Constant(model) => {
+      if !settings.is_valid() {
+        return Err(McmcError::SamplingLimit);
+      }
+
+      return Ok(constant_draw(model));
+    }
   };
+
+  let feature_count = column_modes.len();
+  let width = draw_width(trend_input, feature_count).ok_or(McmcError::SamplingLimit)?;
+  check_posterior_size(settings, width)?;
 
   let layout = DrawLayout {
     trend: trend_input,

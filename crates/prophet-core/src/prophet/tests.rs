@@ -322,6 +322,91 @@ fn fits_the_same_logistic_model_whatever_the_row_order() {
 }
 
 #[test]
+fn fits_only_rows_with_present_targets() {
+  let dates = days(0..12);
+  let values = sales(12);
+  let prices: Vec<_> = (0..12).map(|day| f64::from(day % 5)).collect();
+  let active: Vec<_> = (0..12).map(|day| day % 3 != 1).collect();
+  let capacity = [180.0; 12];
+  let floor = [10.0; 12];
+  let complete = Rows::new(&dates)
+    .capacity(&capacity)
+    .floor(&floor)
+    .regressor("price", &prices)
+    .condition("open", &active);
+  let prophet = Prophet {
+    growth: Growth::Logistic,
+    trend_half_life_days: Some(10.0),
+    regressors: vec![Regressor::new("price")],
+    seasonalities: vec![Seasonality {
+      name: "open-week".to_owned(),
+      period_days: 7.0,
+      fourier_order: 1,
+      prior_scale: None,
+      mode: None,
+      condition: Some("open".to_owned()),
+    }],
+    ..Prophet::default()
+  };
+  let expected = prophet.fit(&complete, &values).unwrap();
+
+  let dates = [&[40 * DAY_MS][..], &dates, &[-DAY_MS]].concat();
+  let with_missing = |column: &[f64]| [&[f64::NAN][..], column, &[f64::NAN]].concat();
+  let mut targets = with_missing(&values);
+  let prices = with_missing(&prices);
+  let capacity = with_missing(&capacity);
+  let floor = with_missing(&floor);
+  let active = [&[false][..], &active, &[true]].concat();
+  let rows = Rows::new(&dates)
+    .capacity(&capacity)
+    .floor(&floor)
+    .regressor("price", &prices)
+    .condition("open", &active);
+  let fitted = prophet.fit(&rows, &targets).unwrap();
+
+  assert_eq!(fitted, expected);
+  assert_eq!(fitted.damping.unwrap().end, 11 * DAY_MS);
+
+  for (rows, name) in [
+    (rows.clone().capacity(&capacity[..13]), "capacity"),
+    (rows.clone().floor(&floor[..13]), "floor"),
+    (
+      Rows {
+        regressors: vec![("price", &prices[..13])],
+        ..rows.clone()
+      },
+      "price",
+    ),
+    (
+      Rows {
+        conditions: vec![("open", &active[..13])],
+        ..rows.clone()
+      },
+      "open",
+    ),
+  ] {
+    assert_eq!(
+      prophet.fit(&rows, &targets).unwrap_err(),
+      Error::LengthMismatch {
+        name: name.to_owned(),
+        expected: 14,
+        actual: 13
+      }
+    );
+  }
+
+  targets[1] = f64::INFINITY;
+  assert_eq!(
+    prophet.fit(&rows, &targets).unwrap_err(),
+    Error::Fit(PiecewiseMapError::InvalidObservation)
+  );
+  assert_eq!(
+    prophet.fit(&rows, &[f64::NAN; 14]).unwrap_err(),
+    Error::Fit(PiecewiseMapError::InsufficientObservations)
+  );
+}
+
+#[test]
 fn applies_holidays_only_on_their_days() {
   let timestamps = days(0..140);
   let mut values = sales(140);
@@ -351,6 +436,315 @@ fn applies_holidays_only_on_their_days() {
 }
 
 #[test]
+fn combines_repeated_holidays_by_name_and_offset() {
+  let timestamps = days(0..140);
+  let mut values = sales(140);
+
+  for day in [30, 60, 90] {
+    values[day] += 80.0;
+  }
+  for day in [61, 91] {
+    values[day] += 40.0;
+  }
+
+  let rows = Rows::new(&timestamps);
+  let mut prophet = Prophet {
+    holidays: vec![
+      Holiday::new("sale", [30 * DAY_MS, 60 * DAY_MS]),
+      Holiday {
+        upper_window: 1,
+        prior_scale: Some(10.0),
+        ..Holiday::new("sale", [60 * DAY_MS, 90 * DAY_MS])
+      },
+    ],
+    ..Prophet::default()
+  };
+  let model = prophet.fit(&rows, &values).unwrap();
+  let dates = [30, 31, 60, 61, 90, 91].map(|day| day * DAY_MS);
+  let forecast = model.predict(&Rows::new(&dates)).unwrap();
+  let effect = component(&forecast, "sale");
+
+  assert_eq!(effect[0], effect[2]);
+  assert_eq!(effect[2], effect[4]);
+  assert_eq!(effect[3], effect[5]);
+  assert_eq!(effect[1], 0.0);
+  assert!((effect[0] - 80.0).abs() < 5.0, "{effect:?}");
+  assert!((effect[3] - 40.0).abs() < 5.0, "{effect:?}");
+
+  prophet.holidays[1].prior_scale = Some(2.0);
+  let error = prophet.fit(&rows, &values).unwrap_err();
+  assert_eq!(error, Error::InconsistentHolidayPrior("sale".to_owned()));
+  assert!(error.to_string().contains("same prior scale"));
+  prophet.holidays[1].prior_scale = None;
+
+  let regressor = Prophet {
+    regressors: vec![Regressor::new("sale")],
+    ..prophet.clone()
+  };
+  let seasonality = Prophet {
+    seasonalities: vec![Seasonality {
+      name: "sale".to_owned(),
+      period_days: 7.0,
+      fourier_order: 1,
+      prior_scale: None,
+      mode: None,
+      condition: None,
+    }],
+    ..prophet
+  };
+  for prophet in [regressor, seasonality] {
+    assert_eq!(
+      prophet.fit(&rows, &values).unwrap_err(),
+      Error::DuplicateName("sale".to_owned())
+    );
+  }
+}
+
+#[test]
+fn defaults_holiday_and_regressor_modes_independently() {
+  let timestamps = days(0..12);
+  let mut values = sales(12);
+  values[2] += 40.0;
+  let regressor: Vec<_> = (0..12).map(|day| f64::from(day % 3 == 1)).collect();
+  let train = Rows::new(&timestamps).regressor("promotion", &regressor);
+  let prophet = Prophet {
+    seasonality_mode: ComponentMode::Multiplicative,
+    holidays: vec![Holiday::new("sale", [timestamps[2], timestamps[5]])],
+    regressors: vec![Regressor::new("promotion")],
+    ..Prophet::default()
+  };
+  let rows = Rows::new(&timestamps[2..3]).regressor("promotion", &[1.0]);
+  let default = prophet
+    .fit(&train, &values)
+    .unwrap()
+    .predict(&rows)
+    .unwrap();
+  let override_mode = Prophet {
+    holidays_mode: Some(ComponentMode::Additive),
+    ..prophet
+  };
+  let forecast = override_mode
+    .fit(&train, &values)
+    .unwrap()
+    .predict(&rows)
+    .unwrap();
+
+  assert_eq!(default.additive, [0.0]);
+  assert_ne!(component(&default, "sale"), [0.0]);
+  assert_eq!(
+    default.multiplicative[0],
+    component(&default, "sale")[0] + component(&default, "promotion")[0]
+  );
+  assert_ne!(forecast.additive, [0.0]);
+  assert_eq!(forecast.additive, component(&forecast, "sale"));
+  assert_eq!(forecast.multiplicative, component(&forecast, "promotion"));
+}
+
+#[test]
+fn forced_builtin_replaces_custom_seasonality_in_place() {
+  let dates = days(0..20);
+  let rows = Rows::new(&dates);
+  let values = [5.0; 20];
+  let custom = Seasonality {
+    name: "weekly".to_owned(),
+    period_days: 8.0,
+    fourier_order: 1,
+    prior_scale: Some(2.0),
+    mode: Some(ComponentMode::Additive),
+    condition: Some("open".to_owned()),
+  };
+  let prophet = Prophet {
+    seasonality_prior_scale: 3.0,
+    seasonality_mode: ComponentMode::Multiplicative,
+    seasonalities: vec![
+      Seasonality {
+        name: "first".to_owned(),
+        condition: None,
+        ..custom.clone()
+      },
+      custom.clone(),
+      Seasonality {
+        name: "last".to_owned(),
+        condition: None,
+        ..custom.clone()
+      },
+    ],
+    ..Prophet::default()
+  };
+  let automatic = prophet
+    .fit(&rows.clone().condition("open", &[true; 20]), &values)
+    .unwrap();
+  assert_eq!(automatic.layout.names, ["first", "weekly", "last"]);
+  assert_eq!(automatic.layout.conditions[1], custom.condition);
+  assert_eq!(automatic.layout.seasonalities[1].period_days, 8.0);
+
+  for (weekly, fourier_order) in [(BuiltIn::On, 3), (BuiltIn::Order(2), 2)] {
+    let forced = Prophet {
+      weekly,
+      ..prophet.clone()
+    }
+    .fit(&rows, &values)
+    .unwrap();
+    let mut expected = Prophet {
+      weekly: BuiltIn::Off,
+      ..prophet.clone()
+    };
+    expected.seasonalities[1] = Seasonality {
+      name: "weekly".to_owned(),
+      period_days: 7.0,
+      fourier_order,
+      prior_scale: None,
+      mode: None,
+      condition: None,
+    };
+
+    assert_eq!(forced, expected.fit(&rows, &values).unwrap());
+  }
+}
+
+#[test]
+fn validates_automatic_changepoint_range_even_with_zero_count() {
+  let dates = days(0..12);
+  let rows = Rows::new(&dates);
+  let values = sales(12);
+
+  for count in [0, 5] {
+    for range in [-0.1, 1.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+      let prophet = Prophet {
+        changepoints: Changepoints::Automatic { count, range },
+        ..Prophet::default()
+      };
+      assert_eq!(
+        prophet.fit(&rows, &values).unwrap_err(),
+        Error::Fit(PiecewiseMapError::InvalidConfiguration)
+      );
+    }
+  }
+
+  let none = Prophet {
+    changepoints: Changepoints::At(vec![]),
+    ..Prophet::default()
+  }
+  .fit(&rows, &values)
+  .unwrap();
+  for (count, range) in [(5, 0.0), (0, 1.0)] {
+    let prophet = Prophet {
+      changepoints: Changepoints::Automatic { count, range },
+      ..Prophet::default()
+    };
+    assert_eq!(prophet.fit(&rows, &values).unwrap(), none);
+  }
+}
+
+#[test]
+fn rejects_python_reserved_names_for_components_and_conditions() {
+  let dates = days(0..12);
+  let rows = Rows::new(&dates);
+  let values = sales(12);
+  let custom = Seasonality {
+    name: "custom".to_owned(),
+    period_days: 7.0,
+    fourier_order: 1,
+    prior_scale: None,
+    mode: None,
+    condition: None,
+  };
+
+  for name in [
+    "trend",
+    "additive_terms",
+    "daily",
+    "weekly",
+    "yearly",
+    "holidays",
+    "zeros",
+    "extra_regressors_additive",
+    "yhat",
+    "extra_regressors_multiplicative",
+    "multiplicative_terms",
+    "trend_upper",
+    "daily_lower",
+    "ds",
+    "y",
+    "cap",
+    "floor",
+    "y_scaled",
+    "cap_scaled",
+    "a_delim_b",
+  ] {
+    let models = [
+      Prophet {
+        holidays: vec![Holiday::new(name, [0])],
+        ..Prophet::default()
+      },
+      Prophet {
+        regressors: vec![Regressor::new(name)],
+        ..Prophet::default()
+      },
+      Prophet {
+        seasonalities: vec![Seasonality {
+          condition: Some(name.to_owned()),
+          ..custom.clone()
+        }],
+        ..Prophet::default()
+      },
+    ];
+    for model in models {
+      assert_eq!(
+        model.fit(&rows, &values).unwrap_err(),
+        Error::InvalidName(name.to_owned())
+      );
+    }
+
+    let model = Prophet {
+      seasonalities: vec![Seasonality {
+        name: name.to_owned(),
+        ..custom.clone()
+      }],
+      ..Prophet::default()
+    };
+    if matches!(name, "daily" | "weekly" | "yearly") {
+      model.fit(&rows, &values).unwrap();
+    } else {
+      assert_eq!(
+        model.fit(&rows, &values).unwrap_err(),
+        Error::InvalidName(name.to_owned())
+      );
+    }
+  }
+}
+
+#[test]
+fn rejects_oversized_feature_matrices_before_building_them() {
+  use crate::fourier::MAX_DENSE_ELEMENTS;
+
+  let prophet = Prophet {
+    holidays: vec![Holiday {
+      upper_window: 4_096,
+      ..Holiday::new("sale", [0])
+    }],
+    ..Prophet::default()
+  };
+  let fitted = prophet.fit(&Rows::new(&days(0..2)), &[1.0; 2]).unwrap();
+  let row_count = MAX_DENSE_ELEMENTS / 4_097 + 1;
+  let dates = vec![0; row_count];
+  let rows = Rows::new(&dates);
+
+  assert!(matches!(
+    fitted.features.matrix::<&[f64]>(&dates, &[]),
+    Err(FourierError::SizeLimitExceeded)
+  ));
+  assert_eq!(
+    prophet.fit(&rows, &vec![1.0; row_count]).unwrap_err(),
+    Error::Fit(PiecewiseMapError::SizeOverflow)
+  );
+  assert_eq!(
+    fitted.predict(&rows).unwrap_err(),
+    Error::Predict(PiecewiseMapPredictionError::SizeOverflow)
+  );
+}
+
+#[test]
 fn simulates_repeatable_intervals_around_the_forecast() {
   let timestamps = days(0..150);
   let model = Prophet::default()
@@ -364,6 +758,8 @@ fn simulates_repeatable_intervals_around_the_forecast() {
 
   assert!(model.diagnostics().is_none());
   assert!(intervals.components.is_empty());
+  assert!(intervals.additive.is_none());
+  assert!(intervals.multiplicative.is_none());
   assert_eq!(forecast, model.predict(&rows).unwrap());
   assert_eq!(
     intervals,
@@ -629,6 +1025,12 @@ fn damps_logistic_forecasts_and_intervals_toward_the_last_fitted_trend() {
   }
   for (row, factor) in [(2, 0.5), (0, 0.25)] {
     assert!((forecast.trend[row] - (level + factor * (plain.trend[row] - level))).abs() < 1e-12);
+    for (bound, plain_bound) in [
+      (&intervals.trend_lower, &plain_intervals.trend_lower),
+      (&intervals.trend_upper, &plain_intervals.trend_upper),
+    ] {
+      assert!((bound[row] - (level + factor * (plain_bound[row] - level))).abs() < 1e-12);
+    }
     assert_eq!(
       forecast.yhat[row],
       forecast.trend[row] * (1.0 + forecast.multiplicative[row]) + forecast.additive[row]
@@ -1013,7 +1415,7 @@ fn posterior_forecasts_and_component_ranges_repeat_for_all_growth_modes() {
     .capacity(&[121.0, 119.0, 122.0])
     .floor(&[11.0, 9.0, 10.0])
     .condition("open", &future_open)
-    .regressor("promotion", &[0.0, 1.0, 0.0]);
+    .regressor("promotion", &[1.0, 1.0, 0.0]);
   let options = IntervalOptions {
     samples: 127,
     width: 0.95,
@@ -1090,6 +1492,18 @@ fn posterior_forecasts_and_component_ranges_repeat_for_all_growth_modes() {
       assert_eq!(component.lower.len(), future.len());
       assert_eq!(component.upper.len(), future.len());
     }
+
+    let holiday = &intervals.components[1];
+    let regressor = &intervals.components[2];
+    for (row, active, inactive) in [(0, regressor, holiday), (2, holiday, regressor)] {
+      assert_ne!(active.lower[row], 0.0);
+      assert_ne!(active.upper[row], 0.0);
+      assert_eq!(inactive.lower[row], 0.0);
+      assert_eq!(inactive.upper[row], 0.0);
+    }
+    let multiplicative = intervals.multiplicative.as_ref().unwrap();
+    assert_eq!(multiplicative.lower, regressor.lower);
+    assert_eq!(multiplicative.upper, regressor.upper);
 
     for (row, &open) in future_open.iter().enumerate() {
       let point = forecast.yhat[row];
@@ -1261,6 +1675,8 @@ fn public_posterior_matches_direct_kernel_fit_and_prediction() {
     model.diagnostics().unwrap().step_sizes,
     direct.diagnostics.unwrap().step_sizes,
   );
+  let additive = intervals.additive.as_ref().unwrap();
+  let multiplicative = intervals.multiplicative.as_ref().unwrap();
 
   for (row, forecast_row) in direct_forecast
     .values()
@@ -1290,10 +1706,14 @@ fn public_posterior_matches_direct_kernel_fit_and_prediction() {
     );
     assert_eq!(
       [
+        additive.lower[row],
+        additive.upper[row],
+        multiplicative.lower[row],
+        multiplicative.upper[row],
         intervals.components[0].lower[row],
         intervals.components[0].upper[row]
       ],
-      direct_ranges[row * 6 + 4..(row + 1) * 6],
+      direct_ranges[row * 6..(row + 1) * 6],
     );
   }
 }
@@ -1336,6 +1756,49 @@ fn constant_mixed_targets_keep_one_draw_without_sampling() {
     assert_eq!(intervals.components.len(), 1);
     assert_eq!(intervals.components[0].lower, vec![0.0; timestamps.len()]);
     assert_eq!(intervals.components[0].upper, vec![0.0; timestamps.len()]);
+  }
+}
+
+#[test]
+fn constant_mixed_targets_only_check_sampling_settings() {
+  use crate::mixed_mcmc::MAX_DRAWS;
+
+  let dates = days(0..24);
+  let rows = Rows::new(&dates);
+  let constant = [4.0; 24];
+  let settings = Sampling::new(MAX_DRAWS / 2, 8);
+
+  for growth in [Growth::Linear, Growth::Flat] {
+    let prophet = Prophet {
+      growth,
+      yearly: BuiltIn::Order(50),
+      changepoints: Changepoints::At(vec![]),
+      sampling: Some(settings),
+      ..Prophet::default()
+    };
+    assert!(
+      prophet
+        .fit(&rows, &constant)
+        .unwrap()
+        .diagnostics()
+        .is_none()
+    );
+    assert_eq!(
+      prophet.fit(&rows, &sales(24)).unwrap_err(),
+      Error::Sampling(McmcError::SamplingLimit)
+    );
+
+    let invalid = Prophet {
+      sampling: Some(Sampling {
+        chains: 0,
+        ..settings
+      }),
+      ..prophet
+    };
+    assert_eq!(
+      invalid.fit(&rows, &constant).unwrap_err(),
+      Error::Sampling(McmcError::SamplingLimit)
+    );
   }
 }
 

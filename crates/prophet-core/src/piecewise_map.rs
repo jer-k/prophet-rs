@@ -139,7 +139,7 @@ pub fn resolve_automatic_changepoints(
   requested_count: usize,
   range: f64,
 ) -> Result<Vec<f64>, PiecewiseMapError> {
-  if !range.is_finite() || range <= 0.0 || range > 1.0 {
+  if !(0.0..=1.0).contains(&range) {
     return Err(PiecewiseMapError::InvalidConfiguration);
   }
 

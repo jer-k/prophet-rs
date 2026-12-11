@@ -165,29 +165,33 @@ impl Posterior {
     .map_err(Error::Intervals)?;
     // The kernel starts each row with the additive and multiplicative totals.
     let row_width = (layout.names.len() + 2) * 2;
+    let component = |name: &str, index| {
+      let bound = |offset| {
+        ranges
+          .iter()
+          .skip(index * 2 + offset)
+          .step_by(row_width)
+          .copied()
+          .collect()
+      };
+
+      ComponentInterval {
+        name: name.to_owned(),
+        lower: bound(0),
+        upper: bound(1),
+      }
+    };
     let components = layout
       .names
       .iter()
       .enumerate()
-      .map(|(index, name)| {
-        let bound = |offset| {
-          ranges
-            .iter()
-            .skip(4 + index * 2 + offset)
-            .step_by(row_width)
-            .copied()
-            .collect()
-        };
-
-        ComponentInterval {
-          name: name.clone(),
-          lower: bound(0),
-          upper: bound(1),
-        }
-      })
+      .map(|(index, name)| component(name, index + 2))
       .collect();
+    let mut intervals = Intervals::from_simulated(simulated, components);
+    intervals.additive = Some(component("additive_terms", 0));
+    intervals.multiplicative = Some(component("multiplicative_terms", 1));
 
-    Ok(Intervals::from_simulated(simulated, components))
+    Ok(intervals)
   }
 }
 
