@@ -18,12 +18,16 @@
 //! # Ok::<(), prophet_core::prophet::Error>(())
 //! ```
 //!
-//! [`prophet`] is the API to use. The other modules are the numerical kernels underneath it.
+//! Use [`prophet`] for fitting and prediction, [`diagnostics`] for evaluation, and
+//! [`future`] for forecast timestamps.
 
 pub mod additional_features;
+mod calendar;
 mod compensated_sum;
+pub mod diagnostics;
 pub mod flat_map;
 pub mod fourier;
+pub mod future;
 pub mod logistic_map;
 pub mod logistic_mcmc;
 pub mod map_objective;

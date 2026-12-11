@@ -9,6 +9,7 @@ use std::fmt;
 use crate::additional_features::{
   AdditionalFeatureLayoutView, FeatureMatrixView, SeasonalityMaskView, unconditional_masks,
 };
+use crate::calendar::DAY_MS;
 use crate::fourier::{FourierError, checked_element_count};
 use crate::logistic_map::{LogisticMapModel, fit_logistic_map, predict_logistic_map};
 use crate::map_uncertainty::{
@@ -37,7 +38,6 @@ mod tests;
 
 use posterior::Posterior;
 
-const DAY_MS: i64 = 86_400_000;
 const FEATURE_DELIMITER: &str = "_delim_";
 
 /// Prophet's fixed output columns before the named components.
@@ -142,7 +142,7 @@ pub enum Changepoints {
 /// Rows to fit or predict, with one value per timestamp for each supplied column.
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
-  timestamps: &'a [i64],
+  pub(crate) timestamps: &'a [i64],
   regressors: Vec<(&'a str, &'a [f64])>,
   conditions: Vec<(&'a str, &'a [bool])>,
   capacity: Option<&'a [f64]>,
@@ -185,8 +185,27 @@ impl<'a> Rows<'a> {
     self
   }
 
+  pub(crate) fn training_order(&self, values: &[f64]) -> Result<Vec<usize>, Error> {
+    self.check_length("values", values.len())?;
+
+    let mut order: Vec<usize> = (0..values.len())
+      .filter(|&row| !values[row].is_nan())
+      .collect();
+    if order.len() < 2 {
+      return Err(Error::Fit(PiecewiseMapError::InsufficientObservations));
+    }
+
+    if values.iter().any(|value| value.is_infinite()) {
+      return Err(Error::Fit(PiecewiseMapError::InvalidObservation));
+    }
+
+    order.sort_by_key(|&row| self.timestamps[row]);
+
+    Ok(order)
+  }
+
   /// One regressor's values, checked against the row count.
-  fn column(&self, name: &str, order: Option<&[usize]>) -> Result<&'a [f64], Error> {
+  pub(crate) fn column(&self, name: &str, order: Option<&[usize]>) -> Result<&'a [f64], Error> {
     let values = self
       .regressors
       .iter()
@@ -222,7 +241,7 @@ impl<'a> Rows<'a> {
     Ok(())
   }
 
-  fn condition_column(&self, name: &str) -> Result<&'a [bool], Error> {
+  pub(crate) fn condition_column(&self, name: &str) -> Result<&'a [bool], Error> {
     let values = self
       .conditions
       .iter()
@@ -247,7 +266,10 @@ impl<'a> Rows<'a> {
     Ok(())
   }
 
-  fn logistic_bounds(&self, order: Option<&[usize]>) -> Result<LogisticBounds<'a>, Error> {
+  pub(crate) fn logistic_bounds(
+    &self,
+    order: Option<&[usize]>,
+  ) -> Result<LogisticBounds<'a>, Error> {
     let capacity = self.capacity.ok_or(Error::MissingCapacity)?;
     self.check_column("capacity", capacity, order, || {
       Error::InvalidLogisticColumn("capacity")
@@ -266,9 +288,9 @@ impl<'a> Rows<'a> {
   }
 }
 
-struct LogisticBounds<'a> {
-  capacity: &'a [f64],
-  floor: Option<&'a [f64]>,
+pub(crate) struct LogisticBounds<'a> {
+  pub(crate) capacity: &'a [f64],
+  pub(crate) floor: Option<&'a [f64]>,
 }
 
 /// Why a model could not be fitted or used.
@@ -443,20 +465,7 @@ impl Prophet {
       return Err(Error::InvalidTrendHalfLife);
     }
 
-    rows.check_length("values", values.len())?;
-
-    let mut order: Vec<usize> = (0..values.len())
-      .filter(|&row| !values[row].is_nan())
-      .collect();
-    if order.len() < 2 {
-      return Err(Error::Fit(PiecewiseMapError::InsufficientObservations));
-    }
-
-    if values.iter().any(|value| value.is_infinite()) {
-      return Err(Error::Fit(PiecewiseMapError::InvalidObservation));
-    }
-
-    order.sort_by_key(|&row| rows.timestamps[row]);
+    let order = rows.training_order(values)?;
 
     let sorted: Vec<i64> = order.iter().map(|&row| rows.timestamps[row]).collect();
     let seasonalities = self.resolve_seasonalities(&sorted);
@@ -676,6 +685,27 @@ impl Prophet {
         mode: seasonality.mode.unwrap_or(self.seasonality_mode),
       })
       .collect()
+  }
+
+  pub(crate) fn with_resolved_seasonalities(&self, sorted: &[i64]) -> Self {
+    Self {
+      yearly: BuiltIn::Off,
+      weekly: BuiltIn::Off,
+      daily: BuiltIn::Off,
+      seasonalities: self
+        .resolve_seasonalities(sorted)
+        .into_iter()
+        .map(|seasonality| Seasonality {
+          name: seasonality.name,
+          period_days: seasonality.spec.period_days,
+          fourier_order: seasonality.spec.fourier_order,
+          prior_scale: Some(seasonality.spec.prior_scale),
+          mode: Some(seasonality.mode),
+          condition: seasonality.condition,
+        })
+        .collect(),
+      ..self.clone()
+    }
   }
 
   /// Holiday columns in Python's order, then regressors with their training statistics.

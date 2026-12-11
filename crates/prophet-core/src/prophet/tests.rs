@@ -1,32 +1,7 @@
 use serde_json::Value;
 
 use super::*;
-use crate::reference_fixtures::{numbers, scaling_mode};
-
-/// Epoch milliseconds of a fixture's `YYYY-MM-DDTHH:MM:SS.mmmZ` timestamp.
-fn epoch(value: &Value) -> i64 {
-  let text = value.as_str().unwrap();
-  let part = |range: std::ops::Range<usize>| text[range].parse::<i64>().unwrap();
-  let (year, month, day) = (part(0..4), part(5..7), part(8..10));
-
-  // Howard Hinnant's `days_from_civil`.
-  let year = if month <= 2 { year - 1 } else { year };
-  let era = year.div_euclid(400);
-  let year_of_era = year.rem_euclid(400);
-  let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-  let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-  let days = era * 146_097 + day_of_era - 719_468;
-
-  days * DAY_MS
-    + part(11..13) * 3_600_000
-    + part(14..16) * 60_000
-    + part(17..19) * 1000
-    + part(20..23)
-}
-
-fn epochs(value: &Value) -> Vec<i64> {
-  value.as_array().unwrap().iter().map(epoch).collect()
-}
+use crate::reference_fixtures::{epoch, epochs, numbers, scaling_mode};
 
 fn days(range: std::ops::Range<i64>) -> Vec<i64> {
   range.map(|day| day * DAY_MS).collect()
