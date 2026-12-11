@@ -1,0 +1,419 @@
+[
+  {
+    "id": "map-explicit-break-small",
+    "dataset": "v1/linear-small.json",
+    "workload": {
+      "kind": "linear-map",
+      "comparison": {
+        "kind": "equivalent-objective",
+        "evidenceId": "linear-output-first-v4"
+      },
+      "configuration": {
+        "changepoints": {
+          "mode": "explicit",
+          "timestamps": ["2020-01-13T00:00:00.000Z"]
+        },
+        "changepointPriorScale": 0.2,
+        "seasonalities": [],
+        "events": [],
+        "regressors": []
+      },
+      "pythonOptimizer": {
+        "algorithm": "Auto",
+        "maxIterations": 10000,
+        "newtonFallback": true,
+        "sigFigs": 12
+      }
+    },
+    "phases": [
+      "adapter-input-conversion",
+      "warm-fit",
+      "warm-predict",
+      "warm-fit-predict",
+      "warm-fit-predict-with-conversion",
+      "cold-first-forecast",
+      "model-json-encode",
+      "model-json-decode",
+      "fresh-process-restored-predict"
+    ],
+    "warmupIterations": 1,
+    "measuredIterations": 3,
+    "independentRuns": 2,
+    "timeoutSeconds": 300,
+    "optimizerQuality": {
+      "kind": "output-first",
+      "investigate": {
+        "objectiveAbsolute": 0.01,
+        "normalizedNoiseAbsolute": 0.0002,
+        "stationarityExcess": 0.01
+      }
+    },
+    "correctnessTolerances": {
+      "trend": {
+        "absolute": 0.01,
+        "relative": 0.002
+      },
+      "component": {
+        "absolute": 0.01,
+        "relative": 0.002
+      },
+      "additive": {
+        "absolute": 0.01,
+        "relative": 0.002
+      },
+      "forecast": {
+        "absolute": 0.01,
+        "relative": 0.002
+      },
+      "noiseScale": {
+        "absolute": 0.01,
+        "relative": 0.02
+      },
+      "persistence": {
+        "absolute": 1e-10,
+        "relative": 0
+      }
+    }
+  },
+  {
+    "id": "map-seasonal-breaks-irregular-medium",
+    "dataset": "v1/map-irregular-medium.json",
+    "workload": {
+      "kind": "linear-map",
+      "comparison": {
+        "kind": "equivalent-objective",
+        "evidenceId": "linear-output-first-v4"
+      },
+      "configuration": {
+        "changepoints": {
+          "mode": "explicit",
+          "timestamps": ["2020-03-26T00:00:00.000Z", "2020-06-09T00:00:00.000Z"]
+        },
+        "changepointPriorScale": 0.2,
+        "seasonalities": [
+          {
+            "name": "weekly-custom",
+            "periodDays": 7,
+            "fourierOrder": 3,
+            "priorScale": 10
+          }
+        ],
+        "events": [],
+        "regressors": []
+      },
+      "pythonOptimizer": {
+        "algorithm": "Auto",
+        "maxIterations": 10000,
+        "newtonFallback": true,
+        "sigFigs": 12
+      }
+    },
+    "phases": [
+      "adapter-input-conversion",
+      "warm-fit",
+      "warm-predict",
+      "warm-fit-predict",
+      "warm-fit-predict-with-conversion",
+      "model-json-encode",
+      "model-json-decode",
+      "fresh-process-restored-predict"
+    ],
+    "warmupIterations": 1,
+    "measuredIterations": 3,
+    "independentRuns": 2,
+    "timeoutSeconds": 300,
+    "optimizerQuality": {
+      "kind": "output-first",
+      "investigate": {
+        "objectiveAbsolute": 0.01,
+        "normalizedNoiseAbsolute": 0.0002,
+        "stationarityExcess": 0.01
+      }
+    },
+    "correctnessTolerances": {
+      "trend": {
+        "absolute": 0.05,
+        "relative": 0.005
+      },
+      "component": {
+        "absolute": 0.05,
+        "relative": 0.005
+      },
+      "additive": {
+        "absolute": 0.05,
+        "relative": 0.005
+      },
+      "forecast": {
+        "absolute": 0.05,
+        "relative": 0.005
+      },
+      "noiseScale": {
+        "absolute": 0.03,
+        "relative": 0.05
+      },
+      "persistence": {
+        "absolute": 1e-10,
+        "relative": 0
+      }
+    }
+  },
+  {
+    "id": "map-mixed-features-explicit-small",
+    "dataset": "v1/map-mixed-features-explicit-small.json",
+    "workload": {
+      "kind": "linear-map",
+      "comparison": {
+        "kind": "equivalent-objective",
+        "evidenceId": "linear-output-first-v4"
+      },
+      "configuration": {
+        "changepoints": {
+          "mode": "explicit",
+          "timestamps": ["2020-01-11T00:00:00.000Z"]
+        },
+        "changepointPriorScale": 0.2,
+        "seasonalities": [
+          {
+            "name": "weekly-on",
+            "periodDays": 7,
+            "fourierOrder": 1,
+            "priorScale": 10,
+            "conditionName": "onSeason"
+          },
+          {
+            "name": "three-day",
+            "periodDays": 3,
+            "fourierOrder": 1,
+            "priorScale": 5
+          }
+        ],
+        "events": [
+          {
+            "name": "launch",
+            "date": "2020-01-08",
+            "lowerWindowDays": 0,
+            "upperWindowDays": 0,
+            "priorScale": 10
+          }
+        ],
+        "regressors": [
+          {
+            "name": "promotion",
+            "priorScale": 10,
+            "standardization": "never"
+          }
+        ]
+      },
+      "pythonOptimizer": {
+        "algorithm": "Auto",
+        "maxIterations": 10000,
+        "newtonFallback": true,
+        "sigFigs": 12
+      }
+    },
+    "phases": [
+      "adapter-input-conversion",
+      "warm-fit",
+      "warm-predict",
+      "warm-fit-predict",
+      "warm-fit-predict-with-conversion",
+      "cold-first-forecast",
+      "model-json-encode",
+      "model-json-decode",
+      "fresh-process-restored-predict"
+    ],
+    "warmupIterations": 1,
+    "measuredIterations": 3,
+    "independentRuns": 2,
+    "timeoutSeconds": 300,
+    "optimizerQuality": {
+      "kind": "output-first",
+      "investigate": {
+        "objectiveAbsolute": 0.01,
+        "normalizedNoiseAbsolute": 0.0002,
+        "stationarityExcess": 0.01
+      }
+    },
+    "correctnessTolerances": {
+      "trend": {
+        "absolute": 0.08,
+        "relative": 0.006
+      },
+      "component": {
+        "absolute": 0.08,
+        "relative": 0.012
+      },
+      "additive": {
+        "absolute": 0.1,
+        "relative": 0.01
+      },
+      "forecast": {
+        "absolute": 0.1,
+        "relative": 0.006
+      },
+      "noiseScale": {
+        "absolute": 0.03,
+        "relative": 0.1
+      },
+      "persistence": {
+        "absolute": 1e-10,
+        "relative": 0
+      }
+    }
+  },
+  {
+    "id": "map-mixed-features-automatic-large",
+    "dataset": "v1/map-mixed-features-automatic-large.json",
+    "workload": {
+      "kind": "linear-map",
+      "comparison": {
+        "kind": "equivalent-objective",
+        "evidenceId": "linear-output-first-v4"
+      },
+      "configuration": {
+        "changepoints": {
+          "mode": "auto",
+          "count": 25,
+          "range": 0.8
+        },
+        "changepointPriorScale": 0.05,
+        "seasonalities": [
+          {
+            "name": "weekly-shared",
+            "periodDays": 7,
+            "fourierOrder": 2,
+            "priorScale": 10
+          },
+          {
+            "name": "monthly-active",
+            "periodDays": 30.5,
+            "fourierOrder": 3,
+            "priorScale": 8,
+            "conditionName": "active"
+          }
+        ],
+        "events": [
+          {
+            "name": "release",
+            "date": "2020-04-10",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 2,
+            "priorScale": 10
+          },
+          {
+            "name": "release",
+            "date": "2020-10-27",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 2,
+            "priorScale": 10
+          },
+          {
+            "name": "release",
+            "date": "2022-03-11",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 2,
+            "priorScale": 10
+          },
+          {
+            "name": "campaign",
+            "date": "2020-04-11",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 0,
+            "priorScale": 6
+          },
+          {
+            "name": "campaign",
+            "date": "2021-05-15",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 0,
+            "priorScale": 6
+          },
+          {
+            "name": "campaign",
+            "date": "2022-03-31",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 0,
+            "priorScale": 6
+          }
+        ],
+        "regressors": [
+          {
+            "name": "binary-auto",
+            "priorScale": 10,
+            "standardization": "auto"
+          },
+          {
+            "name": "numeric-auto",
+            "priorScale": 10,
+            "standardization": "auto"
+          },
+          {
+            "name": "numeric-always",
+            "priorScale": 7,
+            "standardization": "always"
+          },
+          {
+            "name": "numeric-never",
+            "priorScale": 5,
+            "standardization": "never"
+          }
+        ]
+      },
+      "pythonOptimizer": {
+        "algorithm": "Auto",
+        "maxIterations": 10000,
+        "newtonFallback": true,
+        "sigFigs": 12
+      }
+    },
+    "phases": [
+      "adapter-input-conversion",
+      "warm-fit",
+      "warm-predict",
+      "warm-fit-predict",
+      "warm-fit-predict-with-conversion",
+      "cold-first-forecast",
+      "model-json-encode",
+      "model-json-decode",
+      "fresh-process-restored-predict"
+    ],
+    "warmupIterations": 1,
+    "measuredIterations": 2,
+    "independentRuns": 2,
+    "timeoutSeconds": 600,
+    "optimizerQuality": {
+      "kind": "output-first",
+      "investigate": {
+        "objectiveAbsolute": 0.01,
+        "normalizedNoiseAbsolute": 0.0002,
+        "stationarityExcess": 0.01
+      }
+    },
+    "correctnessTolerances": {
+      "trend": {
+        "absolute": 0.5,
+        "relative": 0.015
+      },
+      "component": {
+        "absolute": 0.35,
+        "relative": 0.025
+      },
+      "additive": {
+        "absolute": 0.5,
+        "relative": 0.02
+      },
+      "forecast": {
+        "absolute": 0.5,
+        "relative": 0.015
+      },
+      "noiseScale": {
+        "absolute": 0.08,
+        "relative": 0.15
+      },
+      "persistence": {
+        "absolute": 1e-9,
+        "relative": 0
+      }
+    }
+  }
+]

@@ -1,0 +1,57 @@
+name: Differential
+
+# Compares prophet-rs with pinned Python Prophet 1.4.0 on freshly generated inputs. Each
+# scheduled run draws a new root seed, so coverage accumulates across weeks. Parity failures are
+# reported in the job summary and the uploaded run directory; they never fail the job.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Root seed to rerun (blank draws a new one)"
+        required: false
+      cases:
+        description: "Number of generated cases"
+        required: false
+        default: "200"
+
+permissions:
+  contents: read
+
+jobs:
+  python-prophet:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: ".tool-versions"
+          cache: npm
+
+      - name: Install pinned npm version
+        run: npm install --global "$(node --print 'require("./package.json").packageManager')"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compare against Python Prophet
+        env:
+          SEED: ${{ inputs.seed }}
+          CASES: ${{ inputs.cases || '200' }}
+        run: npm run differential -- ${SEED:+--seed "$SEED"} --cases "$CASES"
+
+      - name: Upload run directory
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: differential
+          path: benchmark/results/differential/
+          retention-days: 30
+          if-no-files-found: ignore

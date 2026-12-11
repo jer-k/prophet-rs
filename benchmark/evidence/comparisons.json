@@ -1,0 +1,362 @@
+{
+  "schemaVersion": 1,
+  "evidence": [
+    {
+      "id": "country-calendar-public-v1",
+      "classification": "equivalent-objective",
+      "statement": "Pinned Prophet 1.4.0/holidays 0.104 country calendars use real add_country_holidays in Python and snapshot-backed public country options in Effect. Matching represented-year training partitions freeze fitted columns; future partitions ignore unseen names. Explicit controls include identical custom and generated occurrences only for fitted names, preserving priors and modes. Existing output-first numerical policy and the original explicit-event quantity tolerances remain unchanged. Reviewed-gap/horizon rejection is separately declared as an intentional difference; opted-in partial results are not completeness evidence.",
+      "prerequisiteFixtures": ["country-holidays.json", "events.json", "mixed-map.json"],
+      "checks": [
+        "pinned provider and Effect snapshot identity",
+        "represented training years and frozen columns",
+        "exact binary training and dynamic future activations",
+        "observed spillovers and retained estimated suffixes",
+        "grouped event effects and reconstructed forecasts",
+        "forecast, components and noise scale",
+        "public JSON and fresh-process persistence",
+        "seeded uncertainty replay under the established scalar evidence class"
+      ]
+    },
+    {
+      "id": "flat-growth-reduced-v1",
+      "classification": "equivalent-objective",
+      "statement": "Featureless or ordinary additive-seasonal flat MAP uses matching absmax/minmax scaling, level/feature/noise priors and exact-constant shortcuts. Fitted output and persistence gates remain required. The Python input adapter explicitly maps shared numeric cells to float64, including integer-spelled constant targets, without altering numeric values or fitted/serialized state.",
+      "prerequisiteFixtures": ["target-scaling.json"],
+      "checks": [
+        "train-only target scaling",
+        "trend",
+        "named components",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "flat-growth-mixed-scaling-v1",
+      "classification": "equivalent-objective",
+      "statement": "The original mixed-flat recipes and their exact rolling prefixes are independently fit with matching absmax or minmax scaling, conditional multiplicative seasonality, additive event and regressor. Direct fits do not inherit Python CV's scaling-copy omission.",
+      "prerequisiteFixtures": ["target-scaling.json", "mixed-map.json", "conditional-map-fit.json"],
+      "checks": [
+        "train-only target scaling",
+        "condition-false zero",
+        "component reconstruction",
+        "regressor transforms",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "training-row-map-v1",
+      "classification": "equivalent-objective",
+      "statement": "Shared complete histories exercise stable sorting, independently weighted duplicate rows, row-index automatic candidates (including repeats), and zero-span numerical outcomes. Only finite comparable results passing the existing quantity tolerances admit timings; failures and NaN forecasts are migration findings, not parity successes.",
+      "prerequisiteFixtures": ["linear-map-fit.json", "changepoint-resolution.json"],
+      "checks": [
+        "resolved changepoints",
+        "row-aligned features",
+        "trend",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "rolling-origin-evaluation-v1",
+      "classification": "different-public-work",
+      "statement": "Explicit shared rolling-origin folds use public evaluation entrypoints but differ in fitted-model setup, uncertainty algorithm, metrics policy, and report shape; absolute timings only.",
+      "checks": [
+        "fold identities",
+        "row alignment",
+        "finite forecasts",
+        "metric score",
+        "interval dimensions",
+        "sequential search"
+      ]
+    },
+    {
+      "id": "fixed-linear-equation-v1",
+      "classification": "equivalent-equation",
+      "statement": "Both adapters publicly restore the same intercept, slope, time origin, and time scale before prediction.",
+      "checks": ["timestamps", "finite output", "authored equation", "persistence equivalence"]
+    },
+    {
+      "id": "explicit-linear-map-objective-v1",
+      "classification": "equivalent-objective",
+      "statement": "Both adapters fit the same nonempty explicit-changepoint linear MAP objective with no additive feature columns.",
+      "prerequisiteFixtures": ["linear-map-fit.json"],
+      "checks": [
+        "model kind",
+        "resolved changepoints",
+        "trend",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "explicit-linear-map-seasonal-objective-v1",
+      "classification": "equivalent-objective",
+      "statement": "Both adapters fit matching explicit changepoints and identically ordered custom Fourier columns and prior scales.",
+      "prerequisiteFixtures": ["linear-map-fit.json"],
+      "checks": [
+        "model kind",
+        "resolved changepoints",
+        "named seasonal components",
+        "additive",
+        "forecast",
+        "noise scale"
+      ]
+    },
+    {
+      "id": "events-map-v1",
+      "classification": "equivalent-objective",
+      "statement": "Both adapters fit two matching UTC/naive-calendar event groups with six offset columns, overlapping activation, future occurrences, and one explicit changepoint.",
+      "prerequisiteFixtures": ["linear-map-fit.json", "conditional-map-fit.json"],
+      "checks": [
+        "event metadata",
+        "event-window activation",
+        "grouped event reconstruction",
+        "trend",
+        "component",
+        "additive",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "regressors-map-v1",
+      "classification": "equivalent-objective",
+      "statement": "Both adapters fit four ordered additive regressors using binary auto, numeric auto, numeric always, and numeric never transforms with matching explicit changepoints.",
+      "prerequisiteFixtures": ["linear-map-fit.json", "conditional-map-fit.json"],
+      "checks": [
+        "regressor order",
+        "stored transforms",
+        "coefficient metadata",
+        "named regressor components",
+        "trend",
+        "additive",
+        "forecast",
+        "noise scale"
+      ]
+    },
+    {
+      "id": "conditional-seasonalities-map-v1",
+      "classification": "equivalent-objective",
+      "statement": "Both adapters fit two order-three weekly seasonalities gated by matching dense and sparse boolean masks with matching explicit changepoints.",
+      "prerequisiteFixtures": ["conditional-seasonality.json", "conditional-map-fit.json"],
+      "checks": [
+        "condition names",
+        "condition-false exact zero",
+        "named seasonal components",
+        "trend",
+        "additive",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "mixed-features-explicit-map-v1",
+      "classification": "equivalent-objective",
+      "statement": "The fixture-scale control combines unconditional and conditional seasonalities, one event, one never-standardized regressor, and the explicit changepoint settings represented by conditional-map-fit.json.",
+      "prerequisiteFixtures": ["conditional-map-fit.json"],
+      "checks": [
+        "complete fitted metadata",
+        "complete named components",
+        "trend",
+        "additive",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "mixed-features-automatic-map-v1",
+      "classification": "equivalent-objective",
+      "statement": "Effect omits map and resolves its automatic 25/0.8 defaults while Python explicitly receives n_changepoints=25 and changepoint_range=0.8; both fit the same ten Fourier and ten additional-feature columns.",
+      "prerequisiteFixtures": [
+        "linear-map-fit.json",
+        "conditional-seasonality.json",
+        "conditional-map-fit.json"
+      ],
+      "checks": [
+        "automatic changepoints",
+        "complete fitted metadata",
+        "all named components",
+        "condition-false exact zero",
+        "event activation",
+        "regressor transforms",
+        "trend",
+        "additive",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "linear-map-target-scaling-v1",
+      "classification": "equivalent-objective",
+      "statement": "The same large-offset linear MAP rows are fit separately with matching absmax or minmax target scaling, explicit changepoint and additive Fourier priors; scaling variants are not equated with each other.",
+      "prerequisiteFixtures": ["target-scaling.json", "linear-map-fit.json"],
+      "checks": [
+        "train-only target scaling",
+        "resolved changepoints",
+        "forecast",
+        "noise scale",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "flat-map-mixed-v1",
+      "classification": "equivalent-objective",
+      "statement": "Flat MAP with minmax scaling and a conditional multiplicative seasonality, additive event and regressor; Python's prior-only trend parameters are at their MAP modes.",
+      "prerequisiteFixtures": ["target-scaling.json", "mixed-map.json", "conditional-map-fit.json"],
+      "checks": [
+        "target scaling",
+        "component modes and units",
+        "condition masks",
+        "named effects",
+        "forecast",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "flat-map-additive-v1",
+      "classification": "equivalent-objective",
+      "statement": "Flat MAP with only additive features: conditional seasonalities, events and regressors, including regressors nearly or exactly collinear with the level or a seasonality. Both libraries optimize Prophet's Stan density with the trend fixed at its level; the unused rate and changepoint parameters stay at zero.",
+      "prerequisiteFixtures": ["target-scaling.json", "mixed-map.json", "conditional-map-fit.json"],
+      "checks": [
+        "target scaling",
+        "condition masks",
+        "named effects",
+        "forecast",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "linear-map-mixed-v1",
+      "classification": "equivalent-objective",
+      "statement": "Linear MAP with nonzero target offset, inherited multiplicative seasonality and explicit additive event/regressor overrides.",
+      "prerequisiteFixtures": ["mixed-map.json", "target-scaling.json"],
+      "checks": [
+        "target scaling",
+        "mode inheritance",
+        "component factors and contributions",
+        "forecast",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "logistic-python-reconciliation-v1",
+      "classification": "equivalent-objective",
+      "statement": "Investigation targets against unmodified Prophet 1.4.0, not established parity. Python selects Newton below 100 retained rows and L-BFGS otherwise with its default fallback. Include growth-only requests, empty changepoints and existing documented differences. Compare pre-fold executable density/KKT evidence, normalized noise, forecasts, components, metadata and public JSON lifecycles. A failed target admits no timing; matching endpoint residuals is not a near-stationarity certificate.",
+      "prerequisiteFixtures": ["logistic-map.json", "mixed-map.json", "target-scaling.json"],
+      "checks": [
+        "default seasonality resolution",
+        "floor policy and train-only scaling",
+        "historical and future forecasts",
+        "component modes and units",
+        "pre-fold executable objective",
+        "constrained endpoint stationarity difference",
+        "normalized noise",
+        "public JSON and fresh-process prediction"
+      ]
+    },
+    {
+      "id": "logistic-map-v1",
+      "classification": "equivalent-objective",
+      "statement": "Nonsingular logistic MAP with nonempty explicit or automatic changepoints, changing capacities, matched floor and scaling policy, additive Fourier effects and optional multiplicative regressor; no empty-point or singular-rate parity claim.",
+      "prerequisiteFixtures": ["logistic-map.json", "mixed-map.json", "target-scaling.json"],
+      "checks": [
+        "floor policy",
+        "train-only scaling",
+        "capacity rows",
+        "named component units",
+        "forecast",
+        "persistence equivalence"
+      ]
+    },
+    {
+      "id": "linear-stan-map-v2",
+      "classification": "equivalent-objective",
+      "statement": "Versioned linear MAP counterparts retain the original rows, priors, scaling and forecast gates at a 10000-step per-attempt budget. Both select Newton below 100 retained rows and L-BFGS otherwise with original-initialization Newton fallback. Independent executable proportional density, constrained KKT residual and normalized noise gates qualify timings; literal stopping is not a KKT certificate.",
+      "prerequisiteFixtures": [
+        "stan-linear-optimizer.json",
+        "linear-map-fit.json",
+        "mixed-map.json",
+        "conditional-map-fit.json"
+      ],
+      "checks": [
+        "independent density",
+        "independent stationarity",
+        "normalized noise",
+        "forecast",
+        "components",
+        "persistence",
+        "independent duplicate rows",
+        "actual algorithm and termination"
+      ]
+    },
+    {
+      "id": "linear-stan-map-fit-quality-v3",
+      "classification": "equivalent-objective",
+      "statement": "Jeremy-approved EP-096 closeout retains the v2 solver, datasets, priors, controls, 10000-step per-attempt budget and existing forecast/component/persistence gates. Independent proportional density differs by at most 0.01 and normalized noise by at most 0.0002. Finite nonnegative constrained stationarity residuals remain mandatory reported diagnostics, but their cross-endpoint equality and near-stationarity certification are deferred to EP-097. Same-point objective/gradient fidelity has separate frozen numerical evidence. No optimum or bitwise trajectory claim is made; archived v2 equality-gate failures remain unchanged.",
+      "prerequisiteFixtures": [
+        "stan-linear-optimizer.json",
+        "linear-map-fit.json",
+        "mixed-map.json",
+        "conditional-map-fit.json"
+      ],
+      "checks": [
+        "independent density",
+        "normalized noise",
+        "finite reported stationarity with EP-097 deferral",
+        "forecast",
+        "components",
+        "metadata",
+        "persistence",
+        "independent duplicate rows",
+        "actual algorithm and termination"
+      ]
+    },
+    {
+      "id": "linear-output-first-v4",
+      "classification": "equivalent-objective",
+      "statement": "Linear growth under the output-first policy shared with logistic growth. Both libraries fit with their defaults (Prophet's Auto selection with Newton fallback; Effect's matching Stan-style policy) on the v1 datasets and priors. Forecasts, components, metadata, noise scale and public JSON persistence gate each case. Fitting objective, normalized noise and constrained stationarity are reported, and gaps beyond the declared thresholds are flagged for investigation rather than failing the case. Default-settings probes pass no options to either library. Zero-span histories remain intentional differences.",
+      "prerequisiteFixtures": [
+        "stan-linear-optimizer.json",
+        "linear-map-fit.json",
+        "mixed-map.json",
+        "conditional-map-fit.json"
+      ],
+      "checks": [
+        "default seasonality resolution",
+        "forecast",
+        "components",
+        "metadata",
+        "noise scale",
+        "persistence",
+        "independent duplicate rows",
+        "reported objective, normalized noise and stationarity",
+        "actual algorithm and termination"
+      ]
+    },
+    {
+      "id": "posterior-nuts-v1",
+      "classification": "equivalent-posterior",
+      "statement": "Full Bayesian fits: Effect's mcmc option and Python's mcmc_samples with fit(seed=...) both run Stan 2.37.0's adaptive NUTS on Prophet's model with CmdStan's default settings, the same chains and Python's half-warmup, half-sampling split. Chains cannot match draw for draw, so posterior-mean forecasts, components and regressor coefficients may differ by a declared fraction of the narrowest 80% value interval, and every trend and value interval bound by the established Monte Carlo allowance at the posterior's draw count instead of its simulated path count. Both libraries must keep the same number of draws and simulate ceil(samples / draws) futures per draw. Divergences and the largest R-hat are reported; Effect's excess over Python is flagged, not gated.",
+      "checks": [
+        "posterior draw count",
+        "posterior-mean forecast",
+        "components",
+        "regressor coefficients",
+        "noise scale",
+        "trend and value interval bounds",
+        "simulated path count",
+        "public JSON and fresh-process persistence",
+        "seeded uncertainty replay"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,350 @@
+import { Effect, Schema } from "effect";
+
+import { BenchmarkPhaseSchema, EvidenceIdSchema } from "./case.ts";
+
+/** Bounded subprocess protocol capacity; name-rich correctness records can exceed Node's 1 MiB default. */
+export const maximumWorkerProtocolBytes = 64 * 1_048_576;
+
+const NonEmptyString = Schema.String.check(Schema.isMinLength(1));
+
+const NonNegativeInteger = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+
+const PositiveInteger = Schema.Int.check(Schema.isGreaterThan(0));
+
+const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+
+/** Runtime schema for the implementation names used by the benchmark protocol. */
+export const BenchmarkImplementationSchema = Schema.Literals(["prophet-rs", "python-prophet"]);
+
+/** One benchmarked public implementation. */
+export type BenchmarkImplementation = typeof BenchmarkImplementationSchema.Type;
+
+/** Runtime schema for one named environment or tool version. */
+export const EnvironmentValueSchema = Schema.Struct({
+  name: NonEmptyString,
+  value: NonEmptyString,
+});
+
+/** Runtime schema for implementation-specific execution provenance. */
+export const BenchmarkEnvironmentSchema = Schema.Struct({
+  runtime: NonEmptyString,
+  runtimeVersion: NonEmptyString,
+  operatingSystem: NonEmptyString,
+  architecture: NonEmptyString,
+  processor: NonEmptyString,
+  containerPlatform: NonEmptyString,
+  versions: Schema.Array(EnvironmentValueSchema),
+  artifactHashes: Schema.Array(EnvironmentValueSchema),
+  numericalThreads: Schema.Array(EnvironmentValueSchema),
+  resources: Schema.Array(EnvironmentValueSchema),
+  memoryMeasurement: NonEmptyString,
+});
+
+/** Implementation-specific execution provenance. */
+export type BenchmarkEnvironment = typeof BenchmarkEnvironmentSchema.Type;
+
+const NamedComponentSchema = Schema.Union([
+  Schema.Struct({ name: NonEmptyString, mode: Schema.Literal("additive"), value: Schema.Finite }),
+  Schema.Struct({
+    name: NonEmptyString,
+    mode: Schema.Literal("multiplicative"),
+    factor: Schema.Finite,
+    contribution: Schema.Finite,
+  }),
+]);
+
+/** Runtime schema for one public forecast projected into the shared correctness surface. */
+export const ForecastProjectionSchema = Schema.Struct({
+  timestamp: Schema.Int,
+  value: Schema.Finite,
+  trend: Schema.Finite,
+  additive: Schema.Finite,
+  multiplicative: Schema.optionalKey(Schema.Finite),
+  seasonalities: Schema.Array(NamedComponentSchema),
+  events: Schema.Array(NamedComponentSchema),
+  regressors: Schema.Array(NamedComponentSchema),
+});
+
+/** One public forecast projected into the shared correctness surface. */
+export type ForecastProjection = typeof ForecastProjectionSchema.Type;
+
+const SeasonalityMetadataSchema = Schema.Struct({
+  name: NonEmptyString,
+  mode: Schema.optionalKey(Schema.Literals(["additive", "multiplicative"])),
+  conditionName: Schema.optionalKey(NonEmptyString),
+});
+
+const EventMetadataSchema = Schema.Struct({
+  name: NonEmptyString,
+  mode: Schema.optionalKey(Schema.Literals(["additive", "multiplicative"])),
+  dates: Schema.Array(NonEmptyString),
+  lowerWindowDays: Schema.Int,
+  upperWindowDays: Schema.Int,
+  priorScale: Schema.Finite.check(Schema.isGreaterThan(0)),
+});
+
+const RegressorTransformSchema = Schema.Union([
+  Schema.Struct({
+    mode: Schema.Literal("identity"),
+    reason: Schema.Literals(["disabled", "binary", "constant"]),
+  }),
+  Schema.Struct({
+    mode: Schema.Literal("standardized"),
+    mean: Schema.Finite,
+    sampleStandardDeviation: Schema.Finite.check(Schema.isGreaterThan(0)),
+  }),
+]);
+
+const RegressorMetadataSchema = Schema.Struct({
+  name: NonEmptyString,
+  priorScale: Schema.Finite.check(Schema.isGreaterThan(0)),
+  standardization: Schema.Literals(["auto", "always", "never"]),
+  mode: Schema.optionalKey(Schema.Literals(["additive", "multiplicative"])),
+  transform: RegressorTransformSchema,
+  coefficient: Schema.Finite,
+  center: Schema.Finite,
+});
+
+/** Runtime schema for untimed correctness evidence emitted by one independent run. */
+export const CorrectnessProjectionSchema = Schema.Struct({
+  caseId: NonEmptyString,
+  run: NonNegativeInteger,
+  status: Schema.Literal("locally-passed"),
+  modelKind: NonEmptyString,
+  targetScaling: Schema.optionalKey(
+    Schema.Struct({
+      mode: Schema.Literals(["absmax", "minmax"]),
+      scale: Schema.Finite,
+      offset: Schema.Finite,
+      floorPolicy: Schema.optionalKey(Schema.Literals(["implicit", "explicit"])),
+    }),
+  ),
+  changepointTimestamps: Schema.Array(Schema.Int),
+  seasonalities: Schema.Array(SeasonalityMetadataSchema),
+  events: Schema.Array(EventMetadataSchema),
+  eventColumnCount: Schema.optionalKey(NonNegativeInteger),
+  calendarSnapshotId: Schema.optionalKey(NonEmptyString),
+  serializedModelBytes: Schema.optionalKey(NonNegativeInteger),
+  countryHolidays: Schema.optionalKey(
+    Schema.Struct({
+      country: NonEmptyString,
+      coverage: Schema.Literals(["reject-known-gaps", "allow-known-gaps"]),
+      priorScale: Schema.Finite.check(Schema.isGreaterThan(0)),
+      provider: Schema.Struct({
+        prophet: Schema.Literal("1.4.0"),
+        holidays: Schema.Literal("0.104"),
+      }),
+      trainingYears: Schema.Array(Schema.Int),
+      columns: Schema.Array(
+        Schema.Struct({ name: NonEmptyString, offsetDays: Schema.Int, priorScale: Schema.Finite }),
+      ),
+      trainingActivations: Schema.Array(Schema.Literals([0, 1])),
+      predictionActivations: Schema.Array(Schema.Literals([0, 1])),
+      ignoredPredictionNames: Schema.Array(NonEmptyString),
+    }),
+  ),
+  regressors: Schema.Array(RegressorMetadataSchema),
+  forecasts: Schema.Array(ForecastProjectionSchema),
+  noiseScale: Schema.optionalKey(Schema.Finite),
+  fitQuality: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ name: NonEmptyString, value: Schema.Finite })),
+  ),
+  persistenceMaximumAbsoluteError: Schema.optionalKey(NonNegativeFinite),
+  evaluation: Schema.optionalKey(
+    Schema.Struct({
+      cutoffs: Schema.Array(Schema.Int),
+      trainingRows: NonNegativeInteger,
+      assessmentRows: NonNegativeInteger,
+      rows: Schema.Array(
+        Schema.Struct({
+          cutoff: Schema.Int,
+          timestamp: Schema.Int,
+          actual: Schema.Finite,
+          predicted: Schema.Finite,
+        }),
+      ),
+      mae: NonNegativeFinite,
+      // Python's performance_metrics on its own rows, which the report scores again with prophet-rs.
+      metricParity: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            horizon: Schema.Literals(["duration", "calendar-month"]),
+            metrics: Schema.Array(NonEmptyString).check(Schema.isMinLength(1)),
+            // Row indexes in the order Python's unstable horizon sort left them.
+            order: Schema.Array(NonNegativeInteger),
+            points: Schema.Array(
+              Schema.Struct({ horizon: Schema.Int, scores: Schema.Array(Schema.Finite) }),
+            ),
+          }),
+        ),
+      ),
+      // Each MASE metric's fold scales, in cutoff order, and its overall score on these rows.
+      scaledErrors: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            metric: NonEmptyString,
+            scales: Schema.Array(Schema.Finite.check(Schema.isGreaterThan(0))),
+            overall: NonNegativeFinite,
+          }),
+        ),
+      ),
+    }),
+  ),
+  uncertainty: Schema.optionalKey(
+    Schema.Struct({
+      algorithm: NonEmptyString,
+      output: Schema.Literals(["intervals", "samples"]),
+      rows: NonNegativeInteger,
+      samples: PositiveInteger,
+      replay: Schema.Literal("passed"),
+      // `streamed`: intervals past the sample-output budget, which has no draws to reduce.
+      reduction: Schema.optionalKey(Schema.Literals(["passed", "streamed"])),
+      finite: Schema.Literal("passed"),
+      intervals: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            trendLower: Schema.Finite,
+            trendUpper: Schema.Finite,
+            valueLower: Schema.Finite,
+            valueUpper: Schema.Finite,
+          }),
+        ),
+      ),
+    }),
+  ),
+  // Rows the public anomaly operation flagged, as indexes into the uncertainty rows. `passed`
+  // records that they are exactly the rows strictly outside that run's own value intervals.
+  anomalies: Schema.optionalKey(
+    Schema.Struct({
+      rows: NonNegativeInteger,
+      ownIntervals: Schema.Literal("passed"),
+      flagged: Schema.Array(
+        Schema.Struct({ index: NonNegativeInteger, timestamp: Schema.Int, actual: Schema.Finite }),
+      ),
+    }),
+  ),
+  // The Stan parameters the refit started from, read from a fit of the first `baseRows` rows
+  // in scaled units.
+  warmStart: Schema.optionalKey(
+    Schema.Struct({
+      baseRows: PositiveInteger,
+      parameters: Schema.Struct({
+        k: Schema.Finite,
+        m: Schema.Finite,
+        sigmaObs: Schema.Finite.check(Schema.isGreaterThan(0)),
+        delta: Schema.Array(Schema.Finite),
+        beta: Schema.Array(Schema.Finite),
+      }),
+    }),
+  ),
+});
+
+/** Untimed correctness evidence emitted by one independent run. */
+export type CorrectnessProjection = typeof CorrectnessProjectionSchema.Type;
+
+/** Runtime schema for one independently collected timing sample set. */
+export const BenchmarkMeasurementSchema = Schema.Struct({
+  caseId: NonEmptyString,
+  implementation: BenchmarkImplementationSchema,
+  phase: BenchmarkPhaseSchema,
+  comparison: Schema.Literals([
+    "equivalent-equation",
+    "equivalent-objective",
+    "equivalent-posterior",
+    "scalar-process-different-public-work",
+    "different-public-work",
+  ]),
+  evidenceId: EvidenceIdSchema,
+  run: NonNegativeInteger,
+  samplesNanoseconds: Schema.Array(PositiveInteger).check(Schema.isMinLength(1)),
+  correctness: Schema.Literal("locally-passed"),
+  peakRssBytes: Schema.optionalKey(NonNegativeInteger),
+});
+
+/** One independently collected timing sample set. */
+export type BenchmarkMeasurement = typeof BenchmarkMeasurementSchema.Type;
+
+/** Runtime schema for an expected setup, correctness, timeout, or runtime failure. */
+export const BenchmarkFailureSchema = Schema.Struct({
+  caseId: NonEmptyString,
+  implementation: BenchmarkImplementationSchema,
+  run: NonNegativeInteger,
+  stage: Schema.Literals(["setup", "correctness", "timeout", "runtime"]),
+  message: NonEmptyString,
+});
+
+/** An expected setup, correctness, timeout, or runtime failure. */
+export type BenchmarkFailure = typeof BenchmarkFailureSchema.Type;
+
+/** Runtime schema for one implementation's complete raw benchmark output. */
+export const ImplementationResultSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  implementation: BenchmarkImplementationSchema,
+  generatedAt: NonEmptyString,
+  environment: BenchmarkEnvironmentSchema,
+  measurements: Schema.Array(BenchmarkMeasurementSchema),
+  failures: Schema.Array(BenchmarkFailureSchema),
+  correctness: Schema.Array(CorrectnessProjectionSchema),
+});
+
+/** One implementation's complete raw benchmark output. */
+export type ImplementationResult = typeof ImplementationResultSchema.Type;
+
+/** Runtime schema for host and source provenance captured before Compose execution. */
+export const RunManifestSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  runId: NonEmptyString,
+  createdAt: NonEmptyString,
+  gitRevision: NonEmptyString,
+  gitDirty: Schema.Boolean,
+  hostPlatform: NonEmptyString,
+  hostRelease: NonEmptyString,
+  hostArchitecture: NonEmptyString,
+  hostProcessor: NonEmptyString,
+  containerPlatform: NonEmptyString,
+  emulated: Schema.Boolean,
+  selectedCases: Schema.Array(NonEmptyString),
+  commands: Schema.Array(NonEmptyString),
+  inputHashes: Schema.Array(EnvironmentValueSchema),
+  containerImages: Schema.Array(EnvironmentValueSchema),
+});
+
+/** Host and source provenance captured before Compose execution. */
+export type RunManifest = typeof RunManifestSchema.Type;
+
+/** Expected failure while parsing a benchmark result artifact. */
+export class BenchmarkResultError extends Schema.TaggedError<BenchmarkResultError>()(
+  "BenchmarkResultError",
+  { message: Schema.String },
+) {}
+
+const decodeImplementationResult = Schema.decodeUnknownEffect(ImplementationResultSchema, {
+  errors: "all",
+  onExcessProperty: "error",
+});
+
+const decodeRunManifest = Schema.decodeUnknownEffect(RunManifestSchema, {
+  errors: "all",
+  onExcessProperty: "error",
+});
+
+/** Parse an untrusted implementation result artifact. */
+export const parseImplementationResult = (
+  input: Parameters<typeof decodeImplementationResult>[0],
+): Effect.Effect<ImplementationResult, BenchmarkResultError> =>
+  decodeImplementationResult(input).pipe(
+    Effect.mapError(
+      (error) =>
+        new BenchmarkResultError({ message: `Invalid benchmark result: ${String(error)}` }),
+    ),
+  );
+
+/** Parse an untrusted run manifest. */
+export const parseRunManifest = (
+  input: Parameters<typeof decodeRunManifest>[0],
+): Effect.Effect<RunManifest, BenchmarkResultError> =>
+  decodeRunManifest(input).pipe(
+    Effect.mapError(
+      (error) => new BenchmarkResultError({ message: `Invalid run manifest: ${String(error)}` }),
+    ),
+  );

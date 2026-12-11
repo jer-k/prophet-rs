@@ -14,3 +14,8 @@ cargo test --workspace
 
 Tests check results against Python Prophet 1.4.0 using the reference data in
 `integration/fixtures/prophet-1.4.0`.
+
+## Benchmarks
+
+The [benchmark guide](benchmark/README.md) covers the Docker comparison with Python Prophet 1.4.0
+and the seed-based differential runner. Node is used for these development tools.

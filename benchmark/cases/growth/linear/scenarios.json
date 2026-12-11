@@ -1,0 +1,228 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "id": "featureless-default",
+      "capability": "default linear fit with no options",
+      "pythonCall": "Prophet().fit(history)",
+      "comparison": "equivalent-objective",
+      "pythonBehavior": "Piecewise MAP with default automatic changepoints; built-in seasonalities may resolve from history.",
+      "timingEligible": true,
+      "evidence": [
+        "benchmark/cases/growth/linear/defaults.ts"
+      ],
+      "timingCase": "linear-defaults-small",
+      "rustCall": "fit(observations)",
+      "rustBehavior": "Piecewise MAP with default automatic changepoints; built-in seasonalities resolve from history, as in Python."
+    },
+    {
+      "id": "explicit-changepoint-fit",
+      "capability": "fit linear MAP with an explicit trend break",
+      "pythonCall": "Prophet(changepoints=dates).fit(history)",
+      "comparison": "equivalent-objective",
+      "timingCase": "map-explicit-break-small",
+      "timingEligible": true,
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/linear-map-fit.json",
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(observations, { map: { changepoints: { mode: 'explicit', timestamps } } })"
+    },
+    {
+      "id": "seasonal-irregular-explicit-fit",
+      "capability": "fit weekly Fourier features and explicit changepoints on irregular dates",
+      "pythonCall": "Prophet(changepoints=dates).add_seasonality(...).fit(history)",
+      "comparison": "equivalent-objective",
+      "timingCase": "map-seasonal-breaks-irregular-medium",
+      "timingEligible": true,
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/linear-map-fit.json",
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(observations, { seasonalities, map })"
+    },
+    {
+      "id": "automatic-changepoints-with-features",
+      "capability": "resolve and fit the default automatic changepoint grid for a featureful linear model",
+      "pythonCall": "Prophet(n_changepoints=25, changepoint_range=0.8).fit(history)",
+      "comparison": "equivalent-objective",
+      "timingCase": "map-mixed-features-automatic-large",
+      "timingEligible": true,
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/changepoint-resolution.json",
+        "integration/fixtures/prophet-1.4.0/linear-map-fit.json",
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(observations, { seasonalities, events, regressors })"
+    },
+    {
+      "id": "built-in-weekly-auto-resolution",
+      "capability": "select built-in weekly seasonality from training history",
+      "pythonCall": "Prophet(weekly_seasonality='auto').fit(history)",
+      "comparison": "selection-policy",
+      "timingEligible": false,
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/seasonality-resolution.json"
+      ],
+      "rustCall": "fit(observations, { builtInSeasonalities: { weekly: 'auto' } })"
+    },
+    {
+      "id": "custom-seasonality",
+      "capability": "fit a caller-defined Fourier seasonality",
+      "pythonCall": "model.add_seasonality(name, period, fourier_order)",
+      "comparison": "equivalent-objective",
+      "timingCase": "map-seasonal-breaks-irregular-medium",
+      "timingEligible": true,
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/fourier.json",
+        "integration/fixtures/prophet-1.4.0/linear-map-fit.json",
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(observations, { seasonalities: [...] })"
+    },
+    {
+      "id": "events",
+      "capability": "fit named event windows, including future occurrences",
+      "pythonCall": "Prophet(holidays=holidays).fit(history)",
+      "comparison": "equivalent-objective",
+      "timingCase": "map-events-small",
+      "timingEligible": true,
+      "evidence": [
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(observations, { events: [...] })"
+    },
+    {
+      "id": "regressors",
+      "capability": "fit known future regressors and reuse training transforms",
+      "pythonCall": "model.add_regressor(name, standardize=...).fit(history)",
+      "comparison": "equivalent-objective",
+      "timingCase": "map-regressors-medium",
+      "timingEligible": true,
+      "evidence": [
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(observationsWithRegressors, { regressors: [...] })"
+    },
+    {
+      "id": "conditional-seasonality",
+      "capability": "gate seasonal features with a boolean condition on each row",
+      "pythonCall": "model.add_seasonality(..., condition_name=name)",
+      "comparison": "equivalent-objective",
+      "timingCase": "map-conditional-seasonalities-medium",
+      "timingEligible": true,
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/conditional-seasonality.json",
+        "integration/fixtures/prophet-1.4.0/conditional-map-fit.json",
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(rowsWithConditions, { seasonalities: [{ conditionName }] })"
+    },
+    {
+      "id": "mixed-feature-composition",
+      "capability": "combine seasonality, events, regressors, and conditional features",
+      "pythonCall": "Prophet(...).add_seasonality(...).add_regressor(...).fit(history)",
+      "comparison": "equivalent-objective",
+      "timingCase": "map-mixed-features-explicit-small",
+      "timingEligible": true,
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/conditional-map-fit.json",
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(completeRows, { seasonalities, events, regressors })"
+    },
+    {
+      "id": "training-row-policy",
+      "capability": "ordering, duplicate timestamps, missing targets, and timestamp parsing",
+      "pythonCall": "model.fit(dataframe)",
+      "comparison": "input-policy",
+      "timingEligible": false,
+      "evidence": [
+        "test/observation.test.ts",
+        "site/guide/your-data.md"
+      ],
+      "rustCall": "fit(observations)"
+    },
+    {
+      "id": "stable-training-sort",
+      "capability": "stably sort complete decoded rows without mutating the caller",
+      "pythonCall": "Prophet(changepoints=dates).fit(unsorted_history)",
+      "comparison": "equivalent-objective",
+      "timingEligible": true,
+      "timingCase": "map-training-unsorted-explicit",
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/linear-map-fit.json",
+        "test/prophet-training-rows.test.ts"
+      ],
+      "rustCall": "fit(unsortedObservations, { map })"
+    },
+    {
+      "id": "independent-duplicate-targets",
+      "capability": "retain all duplicate dates with independently weighted targets",
+      "pythonCall": "model.fit(history_with_repeated_dates)",
+      "comparison": "equivalent-objective",
+      "timingEligible": true,
+      "timingCase": "map-training-duplicates-explicit",
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/linear-map-fit.json",
+        "test/prophet-training-rows.test.ts"
+      ],
+      "rustCall": "fit(duplicateObservations, { map })"
+    },
+    {
+      "id": "repeated-automatic-candidates",
+      "capability": "preserve repeated row-index changepoints through fit, predict and persistence",
+      "pythonCall": "Prophet(n_changepoints=25).fit(duplicate_history)",
+      "comparison": "equivalent-objective",
+      "timingEligible": true,
+      "timingCase": "map-training-duplicates-auto",
+      "evidence": [
+        "integration/fixtures/prophet-1.4.0/changepoint-resolution.json",
+        "test/prophet-training-rows.test.ts"
+      ],
+      "rustCall": "fit(duplicateObservations, { map: { changepoints: { mode: 'auto' } } })"
+    },
+    {
+      "id": "duplicate-covariate-alignment",
+      "capability": "retain differing regressors and conditions at the same training date",
+      "pythonCall": "model.fit(complete_duplicate_history)",
+      "comparison": "equivalent-objective",
+      "timingEligible": true,
+      "timingCase": "map-training-duplicate-features-auto",
+      "evidence": [
+        "test/observation.test.ts",
+        "test/prophet-training-rows.test.ts",
+        "benchmark/evidence/comparisons.json"
+      ],
+      "rustCall": "fit(completeDuplicateRows, { seasonalities, regressors, map })"
+    },
+    {
+      "id": "zero-span-linear-outcomes",
+      "capability": "diagnose failed or non-finite models when all training dates coincide",
+      "pythonCall": "Prophet().fit(same_date_history)",
+      "comparison": "known-difference",
+      "timingEligible": false,
+      "timingCase": "map-training-zero-span-linear-constant",
+      "pythonBehavior": "Varied targets fail optimization; constant targets can return a nominally successful NaN model.",
+      "evidence": [
+        "site/python/accuracy.md",
+        "benchmark/cases/growth/linear/edge-cases.ts"
+      ],
+      "rustCall": "fit(sameDateObservations, { map })",
+      "rustBehavior": "Return a typed degenerate-observations failure; never admit a successful NaN model."
+    },
+    {
+      "id": "zero-span-flat-outcomes",
+      "capability": "fit a finite flat trend without a positive training time range",
+      "pythonCall": "Prophet(growth='flat').fit(same_date_history)",
+      "comparison": "equivalent-objective",
+      "timingEligible": true,
+      "timingCase": "map-training-zero-span-flat-varied",
+      "evidence": [
+        "test/prophet-training-rows.test.ts",
+        "benchmark/cases/growth/linear/edge-cases.ts"
+      ],
+      "rustCall": "fit(sameDateObservations, { growth: 'flat' })"
+    }
+  ]
+}

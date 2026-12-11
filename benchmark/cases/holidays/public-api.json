@@ -1,0 +1,121 @@
+[
+  {
+    "id": "map-events-small",
+    "dataset": "v1/map-events-small.json",
+    "workload": {
+      "kind": "linear-map",
+      "comparison": {
+        "kind": "equivalent-objective",
+        "evidenceId": "linear-output-first-v4"
+      },
+      "configuration": {
+        "changepoints": {
+          "mode": "explicit",
+          "timestamps": ["2020-02-10T00:00:00.000Z"]
+        },
+        "changepointPriorScale": 0.2,
+        "seasonalities": [],
+        "events": [
+          {
+            "name": "release",
+            "date": "2020-01-21",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 2,
+            "priorScale": 10
+          },
+          {
+            "name": "release",
+            "date": "2020-02-20",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 2,
+            "priorScale": 10
+          },
+          {
+            "name": "release",
+            "date": "2020-04-16",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 2,
+            "priorScale": 10
+          },
+          {
+            "name": "campaign",
+            "date": "2020-01-22",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 0,
+            "priorScale": 6
+          },
+          {
+            "name": "campaign",
+            "date": "2020-03-04",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 0,
+            "priorScale": 6
+          },
+          {
+            "name": "campaign",
+            "date": "2020-04-23",
+            "lowerWindowDays": -1,
+            "upperWindowDays": 0,
+            "priorScale": 6
+          }
+        ],
+        "regressors": []
+      },
+      "pythonOptimizer": {
+        "algorithm": "Auto",
+        "maxIterations": 10000,
+        "newtonFallback": true,
+        "sigFigs": 12
+      }
+    },
+    "phases": [
+      "adapter-input-conversion",
+      "warm-fit",
+      "warm-predict",
+      "warm-fit-predict",
+      "warm-fit-predict-with-conversion",
+      "cold-first-forecast",
+      "model-json-encode",
+      "model-json-decode",
+      "fresh-process-restored-predict"
+    ],
+    "warmupIterations": 1,
+    "measuredIterations": 3,
+    "independentRuns": 2,
+    "timeoutSeconds": 300,
+    "optimizerQuality": {
+      "kind": "output-first",
+      "investigate": {
+        "objectiveAbsolute": 0.01,
+        "normalizedNoiseAbsolute": 0.0002,
+        "stationarityExcess": 0.01
+      }
+    },
+    "correctnessTolerances": {
+      "trend": {
+        "absolute": 0.08,
+        "relative": 0.006
+      },
+      "component": {
+        "absolute": 0.08,
+        "relative": 0.01
+      },
+      "additive": {
+        "absolute": 0.1,
+        "relative": 0.01
+      },
+      "forecast": {
+        "absolute": 0.1,
+        "relative": 0.006
+      },
+      "noiseScale": {
+        "absolute": 0.03,
+        "relative": 0.08
+      },
+      "persistence": {
+        "absolute": 1e-10,
+        "relative": 0
+      }
+    }
+  }
+]

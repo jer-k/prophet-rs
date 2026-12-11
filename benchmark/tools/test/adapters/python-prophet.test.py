@@ -1,0 +1,444 @@
+"""Real pinned-Python tests for the benchmark's numeric input mapping."""
+
+import copy
+import json
+from pathlib import Path
+import runpy
+import sys
+import unittest
+
+import numpy as np
+import pandas as pd
+from prophet.diagnostics import performance_metrics
+
+BENCHMARK_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(BENCHMARK_ROOT / "tools" / "adapters"))
+adapter = runpy.run_path(str(BENCHMARK_ROOT / "tools" / "adapters" / "python-prophet.py"))
+
+
+class PythonProphetInputTest(unittest.TestCase):
+    def test_numeric_columns_are_float64_without_changing_values_masks_or_order(self):
+        rows = [
+            {"timestamp": timestamp, "value": value, "capacity": 60, "floor": -5,
+             "regressors": {"promotion": promotion}, "conditions": {"active": active}}
+            for timestamp, value, promotion, active in [
+                ("2024-01-02T00:00:00.000Z", 35, 0, False),
+                ("2024-01-01T00:00:00.000Z", 36.25, 1, True),
+                ("2024-01-01T00:00:00.000Z", 35, 0, False),
+            ]
+        ]
+        original = copy.deepcopy(rows)
+        frame = adapter["records_frame"](rows, include_value=True)
+
+        for column, values in {
+            "y": [35, 36.25, 35], "cap": [60, 60, 60],
+            "floor": [-5, -5, -5], "promotion": [0, 1, 0],
+        }.items():
+            self.assertEqual(frame[column].dtype, np.dtype("float64"))
+            self.assertEqual(frame[column].tolist(), values)
+
+        self.assertEqual(frame["active"].dtype, np.dtype("bool"))
+        self.assertEqual(frame["active"].tolist(), [False, True, False])
+        self.assertEqual(frame["ds"].dt.strftime("%Y-%m-%d").tolist(),
+                         ["2024-01-02", "2024-01-01", "2024-01-01"])
+        self.assertIsNone(frame["ds"].dt.tz)
+        self.assertEqual(rows, original)
+
+        prediction = adapter["records_frame"](rows, include_value=False)
+        self.assertNotIn("y", prediction.columns)
+        self.assertEqual(prediction["floor"].dtype, np.dtype("float64"))
+        self.assertEqual(prediction["active"].dtype, np.dtype("bool"))
+
+    def test_empty_frames_keep_float_targets_only_when_requested(self):
+        training = adapter["records_frame"]([], include_value=True)
+        prediction = adapter["records_frame"]([], include_value=False)
+
+        self.assertTrue(training.empty)
+        self.assertEqual(training["y"].dtype, np.dtype("float64"))
+        self.assertTrue(prediction.empty)
+        self.assertNotIn("y", prediction.columns)
+
+    def test_integer_constant_fits_predicts_and_roundtrips_in_both_scaling_modes(self):
+        path = BENCHMARK_ROOT / "inputs" / "v1" / "flat-constant.json"
+        contents = path.read_bytes()
+        dataset = json.loads(contents)
+        original = copy.deepcopy(dataset)
+        self.assertTrue(all(type(row["value"]) is int for row in dataset["observations"]))
+
+        training, future = adapter["prepare_input"](dataset)
+
+        for scaling in ("absmax", "minmax"):
+            with self.subTest(scaling=scaling):
+                case = {
+                    "id": f"flat-constant-{scaling}",
+                    "workload": {
+                        "kind": "map",
+                        "configuration": {
+                            "growth": "flat", "scaling": scaling,
+                            "changepoints": {"mode": "explicit", "timestamps": []},
+                            "changepointPriorScale": 0.05,
+                            "seasonalities": [], "events": [], "regressors": [],
+                        },
+                        "pythonOptimizer": {
+                            "algorithm": "LBFGS", "maxIterations": 10_000,
+                            "newtonFallback": False,
+                        },
+                    },
+                }
+                model = adapter["fit_model"](training, case)
+                encoded = adapter["model_to_json"](model)
+                restored = adapter["model_from_json"](encoded)
+
+                self.assertEqual(model.scaling, scaling)
+                self.assertEqual(restored.scaling, scaling)
+                self.assertEqual(model.y_min, 35.0 if scaling == "minmax" else 0.0)
+                self.assertEqual(model.y_scale, 1.0 if scaling == "minmax" else 35.0)
+                np.testing.assert_array_equal(model.predict(future)["yhat"], 35.0)
+                np.testing.assert_array_equal(restored.predict(future)["yhat"], 35.0)
+                self.assertEqual(adapter["model_to_json"](model), encoded)
+
+        self.assertEqual(dataset, original)
+        self.assertEqual(path.read_bytes(), contents)
+
+    def flat_case(self, changepoints, prior_scale):
+        return {
+            "id": "flat-changepoints",
+            "workload": {
+                "kind": "map",
+                "configuration": {
+                    "growth": "flat", "scaling": "minmax",
+                    "changepoints": changepoints,
+                    "changepointPriorScale": prior_scale,
+                    "seasonalities": [], "events": [], "regressors": [],
+                },
+                "pythonOptimizer": {
+                    "algorithm": "Auto", "maxIterations": 10_000,
+                    "newtonFallback": True, "sigFigs": 12,
+                },
+            },
+        }
+
+    def test_flat_default_grid_matches_prophet_defaults_and_automatic_newton(self):
+        path = BENCHMARK_ROOT / "inputs" / "v1" / "flat-level.json"
+        training, _ = adapter["prepare_input"](json.loads(path.read_bytes()))
+        default_grid = {"mode": "auto", "count": 25, "range": 0.8}
+        model = adapter["fit_model"](training, self.flat_case(default_grid, 0.05))
+        direct = adapter["Prophet"](growth="flat")
+
+        for field in ("n_changepoints", "changepoint_range", "changepoint_prior_scale"):
+            self.assertEqual(getattr(model, field), getattr(direct, field))
+        self.assertEqual(len(model.changepoints), 25)
+        self.assertEqual(np.asarray(model.params["delta"]).shape, (1, 25))
+        self.assertIn("algorithm=newton", model.stan_fit.runset.cmd(0))
+
+    def test_flat_passes_explicit_changepoints_and_prior_to_prophet(self):
+        path = BENCHMARK_ROOT / "inputs" / "v1" / "flat-level.json"
+        training, _ = adapter["prepare_input"](json.loads(path.read_bytes()))
+        empty = {"mode": "explicit", "timestamps": []}
+        model = adapter["fit_model"](training, self.flat_case(empty, 0.5))
+
+        # Prophet keeps one zero-time dummy delta when no changepoints are requested.
+        self.assertEqual(model.changepoint_prior_scale, 0.5)
+        self.assertEqual(np.asarray(model.params["delta"]).shape, (1, 1))
+
+
+class PythonLogisticReferenceTest(unittest.TestCase):
+    def case(self, count=96, empty=False, defaults=False, prior_scale=0.05):
+        return {
+            "id": "logistic-reference-test",
+            "workload": {
+                "kind": "map",
+                **({"fitRequest": "growth-only"} if defaults else {}),
+                "configuration": {
+                    "growth": "logistic", "scaling": "absmax",
+                    "changepoints": {"mode": "explicit", "timestamps": [] if empty
+                                     else ["2020-02-08T00:00:00.000Z"]},
+                    "changepointPriorScale": prior_scale,
+                    "seasonalities": [], "events": [], "regressors": [],
+                },
+                "pythonOptimizer": {
+                    "algorithm": "Auto", "maxIterations": 10_000,
+                    "newtonFallback": True, "sigFigs": 12,
+                },
+            },
+        }
+
+    def dataset(self, count):
+        path = BENCHMARK_ROOT / "inputs" / "v2" / f"logistic-basic-{count}.json"
+        return adapter["prepare_input"](json.loads(path.read_bytes()))
+
+    def test_growth_only_does_not_disable_builtin_seasonalities(self):
+        model = adapter["configure_model"](self.case(defaults=True))
+        direct = adapter["Prophet"](growth="logistic", uncertainty_samples=0)
+        for field in ("scaling", "n_changepoints", "changepoint_range",
+                      "changepoint_prior_scale", "weekly_seasonality",
+                      "daily_seasonality", "yearly_seasonality"):
+            self.assertEqual(getattr(model, field), getattr(direct, field))
+        self.assertEqual(model.weekly_seasonality, "auto")
+
+    def test_auto_fitting_uses_python_newton_below_100_and_lbfgs_at_100(self):
+        for count, algorithm in ((99, "newton"), (100, "lbfgs")):
+            with self.subTest(count=count):
+                training, _ = self.dataset(count)
+                model = adapter["fit_model"](training, self.case(count=count))
+                self.assertIn(f"algorithm={algorithm}", model.stan_fit.runset.cmd(0))
+                evidence = adapter["map_optimizer_evidence"](model)
+                self.assertAlmostEqual(evidence["objective"],
+                                       -model.stan_fit.optimized_params_dict["lp__"], places=6)
+                self.assertTrue(np.isfinite(evidence["stationarityResidual"]))
+
+    def test_empty_point_evidence_uses_private_prefold_executable_state(self):
+        training, _ = self.dataset(96)
+        for prior_scale in (0.05, 10):
+            with self.subTest(prior_scale=prior_scale):
+                model = adapter["fit_model"](training, self.case(empty=True, prior_scale=prior_scale))
+                self.assertEqual(len(model.changepoints), 0)
+                self.assertEqual(model.changepoints_t.tolist(), [0])
+                # Public delta is zero after Prophet folds it into k; the executable retains it.
+                self.assertEqual(model.params["delta"].tolist(), [[0]])
+                if prior_scale == 10:
+                    self.assertGreater(abs(model.stan_fit.optimized_params_dict["delta[1]"]), 0.1)
+                evidence = adapter["map_optimizer_evidence"](model)
+                self.assertAlmostEqual(evidence["objective"],
+                                       -model.stan_fit.optimized_params_dict["lp__"], places=6)
+
+
+class LaplaceStationarityTest(unittest.TestCase):
+    def test_near_zero_deltas_use_the_subgradient_regardless_of_sign(self):
+        from linear_optimizer_evidence import (
+            LAPLACE_KINK_TOLERANCE, laplace_stationarity_residual)
+
+        # basic-96-auto-minmax endpoints share smooth log-density derivative -11.39111.
+        tau = 0.05
+        smooth = -11.39111
+        self.assertEqual(laplace_stationarity_residual(4.337e-11, smooth - 1 / tau, tau), 0)
+        self.assertEqual(laplace_stationarity_residual(-1.856e-9, smooth + 1 / tau, tau), 0)
+        self.assertEqual(laplace_stationarity_residual(0.0, smooth, tau), 0)
+        self.assertAlmostEqual(laplace_stationarity_residual(0.0, -25.0, tau), 5.0)
+        self.assertEqual(LAPLACE_KINK_TOLERANCE, 1e-6)
+
+        delta = 2 * LAPLACE_KINK_TOLERANCE
+        self.assertEqual(laplace_stationarity_residual(delta, smooth - 1 / tau, tau),
+                         abs(smooth - 1 / tau))
+
+
+class PythonCountryReferenceTest(unittest.TestCase):
+    def case(self, country="US", growth="flat", mode="additive", coverage="reject-known-gaps"):
+        case = copy.deepcopy(json.loads((BENCHMARK_ROOT / "cases" / "holidays" / "public-api.json").read_text())[0])
+        case["id"] = "country-reference-test"
+        case.pop("optimizerQuality", None)
+        case["workload"]["kind"] = "map"
+        case["workload"]["configuration"].update({
+            "growth": growth, "scaling": "absmax", "holidaysMode": mode,
+            "changepoints": {"mode": "explicit", "timestamps": []} if growth == "flat" else {"mode": "auto", "count": 2, "range": 0.8},
+            "seasonalities": [], "events": [], "regressors": [],
+            "countryHolidays": {"country": country, "coverage": coverage, "priorScale": 4},
+        })
+        return case
+
+    def test_real_add_country_holidays_preserves_all_growths_modes_priors_and_restoration(self):
+        for growth in ("linear", "flat", "logistic"):
+            data = "country-logistic-96" if growth == "logistic" else "country-basic-96"
+            dataset = json.loads((BENCHMARK_ROOT / "inputs" / "v5" / f"{data}.json").read_text())
+            training, future = adapter["prepare_input"](dataset)
+            for mode in ("additive", "multiplicative"):
+                with self.subTest(growth=growth, mode=mode):
+                    case = self.case("USA", growth, mode)
+                    model = adapter["fit_model"](training, case)
+                    self.assertEqual(model.country_holidays, "USA")
+                    self.assertEqual(model.holidays_prior_scale, 4)
+                    self.assertEqual(model.holidays_mode, mode)
+                    before = adapter["model_to_json"](model)
+                    _, forecasts = adapter["forecast_projection"](model, future)
+                    adapter["assert_forecasts"](case, dataset, forecasts, model)
+                    projection = adapter["country_projection"](model, future, case, forecasts)
+                    self.assertEqual(projection["country"], "US")
+                    self.assertEqual(projection["trainingYears"], [2024])
+                    self.assertEqual(projection["provider"], {"prophet": "1.4.0", "holidays": "0.104"})
+                    self.assertTrue(all(column["priorScale"] == 4 for column in projection["columns"]))
+                    self.assertEqual(adapter["model_to_json"](model), before)
+                    restored = adapter["model_from_json"](before)
+                    np.testing.assert_array_equal(restored.predict(future)["yhat"], model.predict(future)["yhat"])
+
+    def test_global_priors_reach_python_defaults_and_country_priors_stay_consistent(self):
+        case = self.case(growth="linear")
+        configuration = case["workload"]["configuration"]
+        configuration.update({
+            "seasonalityPriorScale": 0.5, "holidaysPriorScale": 0.25,
+            "countryHolidays": {"country": "US", "coverage": "reject-known-gaps"},
+            "seasonalities": [{"name": "weekly-custom", "periodDays": 7, "fourierOrder": 1}],
+            "events": [{"name": "launch", "date": "2024-01-05", "lowerWindowDays": 0, "upperWindowDays": 0}],
+            "regressors": [{"name": "promotion", "standardization": "never"}],
+        })
+        model = adapter["configure_model"](case)
+        self.assertEqual(model.seasonality_prior_scale, 0.5)
+        self.assertEqual(model.holidays_prior_scale, 0.25)
+        self.assertEqual(model.seasonalities["weekly-custom"]["prior_scale"], 0.5)
+        self.assertTrue(np.isnan(model.holidays["prior_scale"]).all())
+        self.assertEqual(model.extra_regressors["promotion"]["prior_scale"], 0.25)
+
+        # A country prior Python can express only as holidays_prior_scale.
+        configuration["countryHolidays"]["priorScale"] = 0.25
+        self.assertEqual(adapter["configure_model"](case).holidays_prior_scale, 0.25)
+        configuration["countryHolidays"]["priorScale"] = 4
+        with self.assertRaisesRegex(ValueError, "holidays_prior_scale"):
+            adapter["configure_model"](case)
+        del configuration["holidaysPriorScale"]
+        with self.assertRaisesRegex(ValueError, "holidays_prior_scale"):
+            adapter["configure_model"](case)
+        configuration["events"][0]["priorScale"] = 10
+        configuration["regressors"][0]["priorScale"] = 10
+        self.assertEqual(adapter["configure_model"](case).holidays_prior_scale, 4)
+
+    def test_actual_future_features_include_observed_spillovers_but_ignore_unseen_names(self):
+        dataset = json.loads((BENCHMARK_ROOT / "inputs" / "v5" / "country-boundary-96.json").read_text())
+        training, future = adapter["prepare_input"](dataset)
+        case = self.case()
+        model = adapter["fit_model"](training, case)
+        _, forecasts = adapter["forecast_projection"](model, future)
+        adapter["assert_forecasts"](case, dataset, forecasts, model)
+        projection = adapter["country_projection"](model, future, case, forecasts)
+        self.assertEqual(projection["trainingYears"], [2010])
+        self.assertIn("Juneteenth National Independence Day", projection["ignoredPredictionNames"])
+        observed = next(index for index, column in enumerate(projection["columns"])
+                        if column["name"] == "New Year's Day (observed)")
+        self.assertEqual(projection["predictionActivations"][2 * len(projection["columns"]) + observed], 1)
+
+    def test_estimated_names_and_deliberately_empty_provider_results_are_not_normalized(self):
+        for country, data in (("SG", "country-estimated-96"), ("BV", "country-basic-96")):
+            with self.subTest(country=country):
+                dataset = json.loads((BENCHMARK_ROOT / "inputs" / "v5" / f"{data}.json").read_text())
+                training, future = adapter["prepare_input"](dataset)
+                case = self.case(country)
+                model = adapter["fit_model"](training, case)
+                _, forecasts = adapter["forecast_projection"](model, future)
+                adapter["assert_forecasts"](case, dataset, forecasts, model)
+                projection = adapter["country_projection"](model, future, case, forecasts)
+                if country == "SG":
+                    self.assertIn("Chinese New Year (estimated)", projection["ignoredPredictionNames"])
+                else:
+                    self.assertEqual(projection["columns"], [])
+                    self.assertEqual(projection["trainingActivations"], [])
+                    self.assertEqual(projection["predictionActivations"], [])
+
+    def test_explicit_event_names_follow_prophet_feature_column_order(self):
+        dataset = json.loads((BENCHMARK_ROOT / "inputs" / "v5" / "country-basic-96.json").read_text())
+        training, _ = adapter["prepare_input"](dataset)
+        case = self.case()
+        configuration = case["workload"]["configuration"]
+        configuration.pop("countryHolidays")
+        # A space sorts before Prophet's `_delim_` separator, so the longer name's column comes first.
+        configuration["events"] = [
+            {"name": name, "date": date, "lowerWindowDays": 0, "upperWindowDays": 0, "priorScale": 10}
+            for name, date in (("Festival", "2024-01-10"), ("Festival (observed)", "2024-01-11"))
+        ]
+        model = adapter["fit_model"](training, case)
+        features, _, _ = model.make_holiday_features(
+            model.history["ds"], model.construct_holiday_dataframe(model.history["ds"])
+        )
+        expected = list(dict.fromkeys(column.rsplit("_delim_", 1)[0] for column in features.columns))
+        self.assertEqual(expected, ["Festival (observed)", "Festival"])
+        self.assertEqual(adapter["event_names"](model), expected)
+
+    def test_anomalies_flag_exactly_the_rows_outside_their_own_value_intervals(self):
+        dataset = json.loads((BENCHMARK_ROOT / "inputs" / "v7" / "flat-anomalies.json").read_bytes())
+        training, _ = adapter["prepare_input"](dataset)
+        frame = training.drop(columns="y")
+        case = {
+            "id": "anomalies-flat-test",
+            "workload": {
+                "kind": "map", "fitRequest": "growth-only",
+                "configuration": {"growth": "flat"},
+                "pythonOptimizer": {"algorithm": "Auto", "maxIterations": 10_000, "newtonFallback": True},
+                "uncertainty": {"seed": 19, "samples": 200, "intervalWidth": 0.99, "output": "intervals"},
+                "anomalies": {"expected": []},
+            },
+        }
+
+        flagged = adapter["run_anomalies"](training, case)
+        self.assertEqual(flagged.dt.strftime("%Y-%m-%d").tolist(), ["2020-01-31", "2020-04-05", "2020-05-30"])
+
+        model = adapter["fit_model"](training, case)
+        forecast = adapter["run_uncertainty"](model, frame, case)
+        intervals = [{"valueLower": float(lower), "valueUpper": float(upper)}
+                     for lower, upper in zip(forecast["yhat_lower"], forecast["yhat_upper"])]
+        evidence = adapter["assert_anomalies"](training, frame, case, intervals)
+
+        self.assertEqual([row["index"] for row in evidence["flagged"]], [30, 95, 150])
+        self.assertEqual(evidence["flagged"][0]["timestamp"], 1_580_428_800_000)
+
+        widened = [{"valueLower": -1e9, "valueUpper": 1e9} for _ in intervals]
+        with self.assertRaisesRegex(ValueError, "strict exceedance"):
+            adapter["assert_anomalies"](training, frame, case, widened)
+
+    def test_warm_start_refits_from_warm_start_params_of_the_base_rows(self):
+        dataset = json.loads((BENCHMARK_ROOT / "inputs" / "v1" / "flat-seasonal.json").read_bytes())
+        training, _ = adapter["prepare_input"](dataset)
+        case = {
+            "id": "warm-start-flat-test",
+            "workload": {
+                "kind": "map", "fitRequest": "growth-only",
+                "configuration": {"growth": "flat"},
+                "pythonOptimizer": {"algorithm": "Auto", "maxIterations": 10_000, "newtonFallback": True},
+                "warmStart": {"baseRows": 89, "investigateParameterAbsolute": 0.01},
+            },
+        }
+
+        init = adapter["base_warm_start"](training, case)
+        base = adapter["fit_model"](training.iloc[:89], case)
+        self.assertEqual(float(init["m"]), float(base.params["m"].reshape(-1)[0]))
+
+        evidence = adapter["warm_start_evidence"](case, init)
+        self.assertEqual(evidence["baseRows"], 89)
+        self.assertEqual(evidence["parameters"]["sigmaObs"], float(init["sigma_obs"]))
+        self.assertEqual(len(evidence["parameters"]["beta"]), base.params["beta"].shape[1])
+        json.dumps(evidence, allow_nan=False)
+
+        warm = adapter["setup_model"](training, case, init)
+        self.assertEqual(len(warm.history), len(training))
+
+        no_warm_start = {**case, "workload": {key: value for key, value in case["workload"].items()
+                                              if key != "warmStart"}}
+        self.assertIsNone(adapter["base_warm_start"](training, no_warm_start))
+        with self.assertRaisesRegex(ValueError, "longer history"):
+            adapter["base_warm_start"](training.iloc[:89], case)
+
+
+    def test_metric_parity_records_performance_metrics_with_its_horizon_sort_order(self):
+        evaluation = adapter["evaluation_work"]
+        cutoffs = [pd.Timestamp("2020-01-27"), pd.Timestamp("2020-02-24")]
+        rows = [(cutoff, cutoff + pd.Timedelta(days=day)) for cutoff in cutoffs for day in range(1, 41)]
+        result = pd.DataFrame({
+            "ds": [ds for _, ds in rows],
+            "cutoff": [cutoff for cutoff, _ in rows],
+            "y": [10 + (index * 7) % 13 for index in range(len(rows))],
+            "yhat": [9.5 + (index * 5) % 11 for index in range(len(rows))],
+        })
+        case = {"workload": {"metricAggregation": "rolling"}}
+
+        evidence = evaluation.metric_parity(result, case)
+
+        self.assertEqual([entry["horizon"] for entry in evidence], ["duration", "calendar-month"])
+
+        for entry in evidence:
+            monthly = entry["horizon"] == "calendar-month"
+            order = entry["order"]
+            self.assertEqual(sorted(order), list(range(len(result))))
+            months = (result["ds"].dt.to_period("M").astype(int) - result["cutoff"].dt.to_period("M").astype(int)).tolist()
+            horizons = months if monthly else (result["ds"] - result["cutoff"]).tolist()
+            self.assertEqual([horizons[index] for index in order], sorted(horizons))
+
+            expected = performance_metrics(result, metrics=list(evaluation.PARITY_METRICS),
+                                           rolling_window=0.5, monthly=monthly)
+            self.assertEqual(entry["metrics"], list(evaluation.PARITY_METRICS))
+            self.assertEqual([point["scores"] for point in entry["points"]],
+                             [[float(value) for value in row[1:]] for row in expected.itertuples(index=False)])
+
+        self.assertIn("wape", evaluation.PARITY_METRICS)
+
+        with self.assertRaisesRegex(ValueError, "indexed by position"):
+            evaluation.metric_parity(result.iloc[::-1], case)
+
+
+if __name__ == "__main__":
+    unittest.main()

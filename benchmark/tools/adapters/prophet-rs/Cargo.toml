@@ -1,0 +1,15 @@
+[package]
+name = "prophet-rs-benchmark"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+prophet-core = { path = "../../../../crates/prophet-core", features = ["serde"] }
+prophet-holidays = { path = "../../../../crates/prophet-holidays" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+wait-timeout = "0.2"

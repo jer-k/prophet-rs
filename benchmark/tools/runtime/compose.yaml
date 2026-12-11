@@ -1,0 +1,86 @@
+name: prophet-rs-public-benchmark
+
+x-runtime: &runtime
+  platform: ${BENCHMARK_CONTAINER_PLATFORM:?BENCHMARK_CONTAINER_PLATFORM is required}
+  network_mode: none
+  read_only: true
+  tmpfs:
+    - /tmp
+  environment: &runtime-environment
+    BENCHMARK_CASE_IDS: ${BENCHMARK_CASE_IDS:-}
+    BENCHMARK_CASES_PATH: ${BENCHMARK_CASES_PATH:-/workspace/benchmark/cases/growth/linear/public-api.json}
+    BENCHMARK_DATA_ROOT: /workspace/benchmark/inputs
+    BENCHMARK_CONTAINER_PLATFORM: ${BENCHMARK_CONTAINER_PLATFORM:?BENCHMARK_CONTAINER_PLATFORM is required}
+    BENCHMARK_ELIGIBILITY_PATH: /results/eligible-cases.json
+    BENCHMARK_REPORT_MODE: ${BENCHMARK_REPORT_MODE:-final}
+    BENCHMARK_STAGE: ${BENCHMARK_STAGE:-all}
+    OMP_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+    MKL_NUM_THREADS: "1"
+  volumes:
+    - ../../cases:/workspace/benchmark/cases:ro
+    - ../../inputs:/workspace/benchmark/inputs:ro
+    - ../../evidence:/workspace/benchmark/evidence:ro
+    - ${BENCHMARK_HOST_RUN_DIRECTORY:?BENCHMARK_HOST_RUN_DIRECTORY is required}:/results
+
+services:
+  prophet-rs-benchmark:
+    <<: *runtime
+    build:
+      context: ../../..
+      dockerfile: benchmark/tools/runtime/docker/prophet-rs.Dockerfile
+    image: prophet-rs/benchmark-rust:local
+    environment:
+      <<: *runtime-environment
+      BENCHMARK_OUTPUT_PATH: /results/prophet-rs.json
+
+  python-prophet-benchmark:
+    <<: *runtime
+    build:
+      context: ../../..
+      dockerfile: benchmark/tools/runtime/docker/python-prophet.Dockerfile
+    image: prophet-rs/benchmark-python:1.4.0
+    environment:
+      <<: *runtime-environment
+      BENCHMARK_OUTPUT_PATH: /results/python-prophet.json
+
+  benchmark-report:
+    <<: *runtime
+    image: prophet-rs/benchmark-rust:local
+    command: [node, benchmark/tools/report-cli.ts]
+    environment:
+      <<: *runtime-environment
+      BENCHMARK_RUN_DIRECTORY: /results
+      BENCHMARK_EVIDENCE_PATH: /workspace/benchmark/evidence/comparisons.json
+
+  # Differential runs reuse the benchmark images; the run directory holds cases and outcomes.
+  prophet-rs-differential:
+    <<: *runtime
+    image: prophet-rs/benchmark-rust:local
+    command: [prophet-rs-benchmark, --differential]
+    environment:
+      <<: *runtime-environment
+      DIFFERENTIAL_RUN_DIRECTORY: /results
+
+  python-prophet-differential:
+    <<: *runtime
+    image: prophet-rs/benchmark-python:1.4.0
+    command:
+      [/opt/prophet-rs-benchmark/bin/python, benchmark/tools/adapters/python-differential.py]
+    environment:
+      <<: *runtime-environment
+      DIFFERENTIAL_RUN_DIRECTORY: /results
+
+  # Reruns the unchanged CmdStan oracle on requested cases with one-ulp input changes.
+  python-prophet-perturbation:
+    <<: *runtime
+    image: prophet-rs/benchmark-python:1.4.0
+    command:
+      [
+        /opt/prophet-rs-benchmark/bin/python,
+        benchmark/tools/adapters/python-differential.py,
+        --perturbations,
+      ]
+    environment:
+      <<: *runtime-environment
+      DIFFERENTIAL_RUN_DIRECTORY: /results

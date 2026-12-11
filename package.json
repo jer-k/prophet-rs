@@ -1,0 +1,32 @@
+{
+  "name": "prophet-rs-benchmark",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "docker:clean": "node benchmark/tools/docker-cleanup-cli.ts",
+    "benchmark": "node benchmark/tools/run.ts",
+    "benchmark:setup": "node benchmark/tools/generate-data.ts",
+    "benchmark:builder": "node benchmark/tools/docker-builder-cli.ts",
+    "benchmark:test": "vitest run --config benchmark/vitest.config.ts",
+    "benchmark:typecheck": "tsrs --noEmit -p benchmark/tsconfig.json",
+    "benchmark:baseline": "node benchmark/tools/retain.ts",
+    "benchmark:retain": "node benchmark/tools/retain.ts",
+    "benchmark:catalog": "node benchmark/tools/catalog-cli.ts",
+    "benchmark:results": "node benchmark/tools/results-cli.ts",
+    "benchmark:compare": "node benchmark/tools/compare-cli.ts",
+    "differential": "node benchmark/tools/differential-cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.5",
+    "effect": "4.0.6",
+    "effect-prophet": "1.0.0",
+    "fast-check": "4.10.2",
+    "tsrs": "0.20.1-ts7.1.0-beta",
+    "typescript": "7.0.2",
+    "vitest": "5.0.3"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "packageManager": "npm@11.12.1"
+}
