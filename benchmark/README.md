@@ -221,7 +221,8 @@ and [measurement contracts](tools/MEASUREMENTS.md).
 - Warm starts, regressor predictor models, authored fixed-linear predictions, and flat MAP
   workloads pinned to L-BFGS without fallback, including their prefix, CV and uncertainty variants.
 - Parameter search, selection and holdout reports, parallel evaluation, naive baselines, and
-  custom and scaled-error metric phases. Built-in elapsed and calendar-month metrics are covered.
+  custom and scaled-error metric phases. Every case that times built-in metrics must pass exact
+  shared-metric parity on Python's cross-validation rows for elapsed and calendar-month horizons.
 - Calendar coverage-policy rejections, the calendar-overhead command, traced fits and
   WebAssembly-specific measurements. Country lifecycle timing and activation gates are covered.
 - Raw uncertainty sample output and same-draw quantile reconstruction on the Rust side. Bounds,
@@ -275,11 +276,14 @@ trend and components.
 | `prophet-rs-failed`    | Python fitted; prophet-rs failed with a fitting/prediction error or a defect | yes            |
 | `prophet-rs-rejected`  | Python fitted; prophet-rs rejected the input as invalid                      | no, listed     |
 | `python-failed`    | prophet-rs fitted; Python failed                                             | no, listed     |
-| `worker-failed`    | A worker failed to report an outcome or a case exceeded its deadline          | yes            |
+| `worker-failed`    | A worker crashed, reported a signaled optimizer, or exceeded its deadline | yes            |
 | `both-failed`      | Neither fitted                                                           | no             |
 
 If a worker exits without identifying the model stage, the report records its stage as
-`unknown`. Worker failures and deadlines take precedence over model failures.
+`unknown`. Worker failures and deadlines take precedence over model failures. The Python
+coordinator enforces the deadline outside the case process and kills and reaps the case's process
+group on timeout, including CmdStan. A signal that terminates CmdStan during fitting is reported as
+a worker failure at the fit stage.
 
 Fit objectives are not compared. On near-noiseless data they are dominated by `log σ` and move by
 hundreds while forecasts agree to 10⁻¹², and the two libraries' objective constants differ for
@@ -314,8 +318,9 @@ A case becomes `oracle-sensitive` only when prophet-rs's noise scale and every c
 quantity, row by row, lie within the range of Python's original and perturbed fits, widened by
 the strict tolerances. It is counted separately, keeps its original verdict and the full evidence
 in `report.json`, and is written to `oracle-sensitive/`. A case outside the spread keeps its
-verdict, with the same evidence attached. The verdict alone requests the check: the recorded
-relative target span and span in ulps describe the input but never forgive a mismatch. At most 25
+verdict, with the same evidence attached. A timeout or worker failure in any perturbation yields
+`worker-failed` and retains the failed perturbation in the report. The original verdict requests the
+check. The report also records the relative target span and span in ulps. At most 25
 cases are checked per run, costing up to 200 extra Python fits; later candidates keep their
 verdicts and are counted as unchecked.
 

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -438,13 +439,48 @@ class PythonCountryReferenceTest(unittest.TestCase):
             self.assertEqual([point["scores"] for point in entry["points"]],
                              [[float(value) for value in row[1:]] for row in expected.itertuples(index=False)])
 
-        self.assertIn("wape", evaluation.PARITY_METRICS)
-
         with self.assertRaisesRegex(ValueError, "indexed by position"):
             evaluation.metric_parity(result.iloc[::-1], case)
 
         result.loc[0, "y"] = -1e-9
         self.assertTrue(all("mape" not in entry["metrics"] for entry in evaluation.metric_parity(result, case)))
+
+    def test_evaluation_correctness_emits_metric_evidence_for_elapsed_metrics(self):
+        source = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
+        dataset = adapter["load_dataset"](source)
+        case = {**source, "phases": ["evaluation-metrics"], "workload": {
+            **source["workload"], "metricAggregation": "rolling",
+            "configuration": {**source["workload"]["configuration"], "growth": "linear"},
+            "plan": {"cutoffs": [dataset["observations"][10]["timestamp"]], "horizonMs": 3 * 86_400_000},
+        }}
+        result = adapter["evaluation_work"].correctness(
+            case, dataset, adapter["configure_model"], adapter["fit_model"], adapter["records_frame"], 0)
+        self.assertEqual([item["horizon"] for item in result["evaluation"]["metricParity"]],
+                         ["duration", "calendar-month"])
+
+    def test_metric_parity_serializes_zero_actuals_with_shared_metrics_only(self):
+        result = pd.DataFrame({
+            "ds": pd.date_range("2020-01-28", periods=3),
+            "cutoff": pd.Timestamp("2020-01-27"),
+            "y": [0.0, 1.0, 2.0],
+            "yhat": [1.0, 1.0, 2.0],
+        })
+        case = {"workload": {"metricAggregation": "overall"}}
+        evidence = adapter["evaluation_work"].metric_parity(result, case)
+        self.assertEqual(json.loads(json.dumps(evidence, allow_nan=False)), evidence)
+        self.assertEqual([item["metrics"] for item in evidence], [["mae", "rmse", "smape", "mdape"]] * 2)
+
+    def test_metric_parity_encodes_nonfinite_shared_scores(self):
+        result = pd.DataFrame({
+            "ds": pd.date_range("2020-01-28", periods=2),
+            "cutoff": pd.Timestamp("2020-01-27"),
+            "y": [0.0, 0.0],
+            "yhat": [1.0, 0.0],
+        })
+        case = {"workload": {"metricAggregation": "horizons"}}
+        evidence = adapter["evaluation_work"].metric_parity(result, case)
+        self.assertEqual(json.loads(json.dumps(evidence, allow_nan=False)), evidence)
+        self.assertEqual([point["scores"][-1] for point in evidence[0]["points"]], ["Infinity", "NaN"])
 
     def test_evaluation_converts_history_and_plan_once(self):
         evaluation = adapter["evaluation_work"]
@@ -452,7 +488,8 @@ class PythonCountryReferenceTest(unittest.TestCase):
         dataset = adapter["load_dataset"](source)
         cutoff = dataset["observations"][10]["timestamp"]
 
-        for phase in ("evaluation-point", "evaluation-intervals", "cold-first-evaluation"):
+        for phase in ("evaluation-input-conversion", "evaluation-point", "evaluation-intervals",
+                      "cold-first-evaluation"):
             with self.subTest(phase=phase):
                 converted = []
                 plans = []
@@ -464,8 +501,7 @@ class PythonCountryReferenceTest(unittest.TestCase):
                         return super().__getitem__(name)
 
                 def records_frame(rows, include_value):
-                    if rows:
-                        converted.append(len(rows))
+                    converted.append(len(rows))
                     return adapter["records_frame"](rows, include_value)
 
                 case = {**source, "workload": Workload(
@@ -477,7 +513,7 @@ class PythonCountryReferenceTest(unittest.TestCase):
 
                 self.assertGreater(len(result), 0)
                 self.assertEqual(converted, [len(dataset["observations"])])
-                self.assertEqual(plans, ["plan"])
+                self.assertEqual(plans, [] if phase == "evaluation-input-conversion" else ["plan"])
 
     def test_cold_worker_reads_the_supplied_case_without_a_catalog(self):
         source = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
@@ -492,6 +528,81 @@ class PythonCountryReferenceTest(unittest.TestCase):
 
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn(adapter["PROTOCOL_PREFIX"], child.stdout)
+
+
+class PythonDifferentialWorkerTest(unittest.TestCase):
+    def run_differential(self, directory, setup, timeout):
+        source = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
+        case = {**source, "dataset": adapter["load_dataset"](source)}
+        (directory / "cases.json").write_text(json.dumps([case]), encoding="utf-8")
+        script = BENCHMARK_ROOT / "tools" / "adapters" / "python-differential.py"
+        child = subprocess.run(
+            [sys.executable, "-c", setup + "\nimport runpy; runpy.run_path(" + repr(str(script))
+             + ", run_name='__main__')"],
+            env={**os.environ, "DIFFERENTIAL_RUN_DIRECTORY": str(directory),
+                 "DIFFERENTIAL_CASE_TIMEOUT_SECONDS": str(timeout)},
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        return json.loads((directory / "python-prophet.jsonl").read_text(encoding="utf-8"))
+
+    def test_deadline_cannot_be_swallowed_by_prophet_backend_selection(self):
+        setup = """
+import time
+from prophet.models import CmdStanPyBackend
+CmdStanPyBackend.load_model = lambda self: time.sleep(20)
+"""
+        with TemporaryDirectory() as directory:
+            outcome = self.run_differential(Path(directory), setup, timeout=2)
+        self.assertEqual(outcome["error"], "CaseTimeout")
+
+    def run_with_optimizer(self, directory, command, timeout):
+        optimizer = directory / "optimizer"
+        optimizer.write_text(command + "\n", encoding="utf-8")
+        setup = f"""
+from cmdstanpy.model import RunSet
+RunSet.cmd = lambda self, idx: ["/bin/sh", {str(optimizer)!r}]
+"""
+        return self.run_differential(directory, setup, timeout)
+
+    def test_deadline_reaps_cmdstan_and_its_child(self):
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            pid_file = directory / "optimizer.pid"
+            try:
+                outcome = self.run_with_optimizer(
+                    directory, f"sleep 60 & echo $$ $! > '{pid_file}'; wait", timeout=3)
+                pids = [int(pid) for pid in pid_file.read_text(encoding="utf-8").split()]
+                self.assertEqual(len(pids), 2)
+                for pid in pids:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                self.assertEqual(outcome["error"], "CaseTimeout")
+            finally:
+                if pid_file.exists():
+                    for pid in pid_file.read_text(encoding="utf-8").split():
+                        try:
+                            os.kill(int(pid), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    def test_signal_to_case_worker_is_a_worker_failure(self):
+        setup = """
+import os
+import signal
+from prophet.models import CmdStanPyBackend
+CmdStanPyBackend.load_model = lambda self: os.kill(os.getpid(), signal.SIGKILL)
+"""
+        with TemporaryDirectory() as directory:
+            outcome = self.run_differential(Path(directory), setup, timeout=10)
+        self.assertEqual(outcome["error"], "WorkerFailure")
+        self.assertEqual(outcome["stage"], "unknown")
+
+    def test_sigkill_from_cmdstan_is_a_worker_failure(self):
+        with TemporaryDirectory() as directory:
+            outcome = self.run_with_optimizer(Path(directory), "kill -KILL $$", timeout=10)
+        self.assertEqual(outcome["error"], "WorkerFailure")
+        self.assertEqual(outcome["stage"], "fit")
 
 
 if __name__ == "__main__":

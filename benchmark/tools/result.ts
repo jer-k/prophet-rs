@@ -173,7 +173,12 @@ export const CorrectnessProjectionSchema = Schema.Struct({
             // Row indexes in the order Python's unstable horizon sort left them.
             order: Schema.Array(NonNegativeInteger),
             points: Schema.Array(
-              Schema.Struct({ horizon: Schema.Int, scores: Schema.Array(Schema.Finite) }),
+              Schema.Struct({
+                horizon: Schema.Int,
+                scores: Schema.Array(
+                  Schema.Union([Schema.Finite, Schema.Literals(["NaN", "Infinity", "-Infinity"])]),
+                ),
+              }),
             ),
           }),
         ),

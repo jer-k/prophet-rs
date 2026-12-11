@@ -2,6 +2,7 @@ import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 
 import { parseBenchmarkCases, type BenchmarkCase } from "../case.ts";
+import { evaluationCases } from "../../cases/diagnostics/evaluation.ts";
 import { mcmcCases } from "../../cases/bayesian/mcmc.ts";
 import { linearGrowthEdgeCases } from "../../cases/growth/linear/edge-cases.ts";
 import { anomalyCases } from "../../cases/uncertainty/anomalies.ts";
@@ -467,6 +468,92 @@ describe("benchmark reporting", () => {
       expect(failed.correctness[0]?.status).toBe("failed");
       expect(failed.timings).toEqual([]);
     }
+  });
+
+  it.each([
+    "evaluation-linear-point",
+    "evaluation-logistic-point",
+    "evaluation-logistic-large-point",
+    "evaluation-logistic-large-months-metrics",
+  ])("withholds metric timings for %s when parity evidence is missing", async (caseId) => {
+    const evaluationCase = evaluationCases.find((item) => item.id === caseId);
+    if (evaluationCase === undefined) throw new Error(`Unknown evaluation case ${caseId}`);
+
+    const resultInput = (implementation: "prophet-rs" | "python-prophet") => {
+      const input = makeResultInput(implementation, 10);
+      return {
+        ...input,
+        correctness: [
+          {
+            ...correctness,
+            caseId,
+            evaluation: {
+              cutoffs: [0],
+              trainingRows: 20,
+              assessmentRows: 1,
+              mae: 0,
+              rows: [{ cutoff: 0, timestamp: 86_400_000, actual: 2, predicted: 2 }],
+            },
+          },
+        ],
+        measurements: [
+          {
+            ...input.measurements[0],
+            caseId,
+            phase: "evaluation-metrics",
+            comparison: "different-public-work",
+            evidenceId: evaluationCase.workload.comparison.evidenceId,
+          },
+        ],
+      };
+    };
+
+    const [cases, manifest, rust, python] = await Promise.all([
+      Effect.runPromise(parseBenchmarkCases([{ ...evaluationCase, independentRuns: 1 }])),
+      Effect.runPromise(parseRunManifest({ ...manifestInput, selectedCases: [caseId] })),
+      Effect.runPromise(parseImplementationResult(resultInput("prophet-rs"))),
+      Effect.runPromise(parseImplementationResult(resultInput("python-prophet"))),
+    ]);
+    const report = buildBenchmarkReport(
+      manifest,
+      cases,
+      rust,
+      python,
+      new Set([evaluationCase.workload.comparison.evidenceId]),
+    );
+
+    expect(report.correctness[0]).toMatchObject({
+      caseId,
+      status: "failed",
+      note: "Python metric parity evidence is missing.",
+    });
+    expect(report.timings).toHaveLength(0);
+  });
+
+  it("parses explicitly encoded non-finite metric scores", async () => {
+    const scores = ["Infinity", "-Infinity", "NaN", 1.5];
+    const projection = {
+      ...correctness,
+      evaluation: {
+        cutoffs: [0],
+        trainingRows: 20,
+        assessmentRows: 1,
+        rows: [{ cutoff: 0, timestamp: 86_400_000, actual: 0, predicted: 2 }],
+        mae: 2,
+        metricParity: [
+          {
+            horizon: "duration",
+            metrics: ["mae", "rmse", "smape", "mdape"],
+            order: [0],
+            points: [{ horizon: 86_400_000, scores }],
+          },
+        ],
+      },
+    };
+    const raw = { ...makeResultInput("python-prophet", 10), correctness: [projection] };
+    const decoded = await Effect.runPromise(parseImplementationResult(raw));
+
+    expect(decoded.correctness[0]?.evaluation?.metricParity?.[0]?.points[0]?.scores).toEqual(scores);
   });
 
   it("reports accepted absolute timings and native provenance without rankings", async () => {

@@ -139,7 +139,55 @@ struct MetricEvidence {
 #[derive(Deserialize)]
 struct MetricPoint {
   horizon: i64,
-  scores: Vec<f64>,
+  scores: Vec<MetricScore>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum MetricScore {
+  Finite(f64),
+  NonFinite(NonFiniteScore),
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+enum NonFiniteScore {
+  #[serde(rename = "NaN")]
+  Nan,
+  Infinity,
+  #[serde(rename = "-Infinity")]
+  NegativeInfinity,
+}
+
+impl From<f64> for MetricScore {
+  fn from(value: f64) -> Self {
+    match value {
+      f64::INFINITY => Self::NonFinite(NonFiniteScore::Infinity),
+      f64::NEG_INFINITY => Self::NonFinite(NonFiniteScore::NegativeInfinity),
+      value if value.is_nan() => Self::NonFinite(NonFiniteScore::Nan),
+      value => Self::Finite(value),
+    }
+  }
+}
+
+impl PartialEq for MetricScore {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Finite(a), Self::Finite(b)) => a.to_bits() == b.to_bits(),
+      (Self::NonFinite(a), Self::NonFinite(b)) => a == b,
+      _ => false,
+    }
+  }
+}
+
+impl std::fmt::Display for MetricScore {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Finite(value) => write!(formatter, "{value:.17e}"),
+      Self::NonFinite(NonFiniteScore::Nan) => formatter.write_str("NaN"),
+      Self::NonFinite(NonFiniteScore::Infinity) => formatter.write_str("Infinity"),
+      Self::NonFinite(NonFiniteScore::NegativeInfinity) => formatter.write_str("-Infinity"),
+    }
+  }
 }
 
 pub fn metric_parity(request: MetricRequest) -> Result<Option<String>> {
@@ -251,9 +299,10 @@ pub fn metric_parity(request: MetricRequest) -> Result<Option<String>> {
           }
         };
 
-        if rust.to_bits() != python.to_bits() {
+        let rust = MetricScore::from(rust);
+        if rust != python {
           return Ok(Some(format!(
-            "prophet-rs {} {metric} at horizon {} differs from Python: {rust:.17e} vs {python:.17e}",
+            "prophet-rs {} {metric} at horizon {} differs from Python: {rust} vs {python}",
             evidence.horizon, score.horizon
           )));
         }
@@ -308,6 +357,43 @@ mod tests {
     assert!(check(1e-8, None).unwrap().contains("missing mape"));
     assert_eq!(check(-1e-9, None), None);
     assert!(check(-1e-9, Some(0.0)).unwrap().contains("unexpected mape"));
+  }
+
+  #[test]
+  fn verifies_nonfinite_shared_metrics_through_json() {
+    let check = |predicted: f64, score: &str| {
+      let metrics = ["mae", "rmse", "smape", "mdape"];
+      let scores = json!([
+        predicted,
+        predicted,
+        if predicted == 0.0 { 0.0 } else { 2.0 },
+        score
+      ]);
+      let request = serde_json::from_value(json!({
+        "aggregation": "horizons",
+        "evaluation": {
+          "rows": [{ "cutoff": 0, "timestamp": crate::input::DAY_MS, "actual": 0, "predicted": predicted }],
+          "metricParity": [
+            { "horizon": "duration", "order": [0], "metrics": metrics,
+              "points": [{ "horizon": crate::input::DAY_MS, "scores": scores }] },
+            { "horizon": "calendar-month", "order": [0], "metrics": metrics,
+              "points": [{ "horizon": 0, "scores": scores }] },
+          ],
+        },
+      }))
+      .unwrap();
+
+      metric_parity(request).unwrap()
+    };
+
+    assert_eq!(check(1.0, "Infinity"), None);
+    assert_eq!(check(0.0, "NaN"), None);
+    assert!(check(1.0, "NaN").unwrap().contains("mdape at horizon"));
+    assert!(
+      check(1.0, "-Infinity")
+        .unwrap()
+        .contains("mdape at horizon")
+    );
   }
 
   #[test]

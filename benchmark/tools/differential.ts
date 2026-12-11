@@ -229,11 +229,11 @@ export const oracleCheckVerdicts: ReadonlySet<DifferentialVerdict> = new Set([
 export const maximumOracleChecks = 25;
 
 /** One perturbed oracle run, summarized in target-span units. */
-export interface OracleVariantSummary {
-  readonly perturbation: OraclePerturbation;
-  readonly status: "fitted" | "failed" | "incomparable";
-  readonly noiseScale?: number;
-}
+export type OracleVariantSummary = { readonly perturbation: OraclePerturbation } & (
+  | { readonly status: "fitted"; readonly noiseScale: number }
+  | { readonly status: "incomparable" }
+  | Omit<DifferentialFailure, "caseId">
+);
 
 /**
  * Evidence from rerunning the unchanged CmdStan oracle with one-ulp input changes.
@@ -327,14 +327,17 @@ const forecastDifferences = (
   };
 };
 
+const summarizeFailure = <Failure extends DifferentialFailure>({
+  caseId: _caseId,
+  ...summary
+}: Failure): Omit<Failure, "caseId"> => summary;
+
 const summarize = (outcome: DifferentialOutcome): OutcomeSummary => {
   if (outcome.status === "fitted") {
     return { status: "fitted", seconds: outcome.seconds };
   }
 
-  const { caseId: _caseId, ...summary } = outcome;
-
-  return summary;
+  return summarizeFailure(outcome);
 };
 
 /** Judge forecasts that both implementations produced for comparable rows. */
@@ -467,7 +470,7 @@ const sameLayout = (
  * The oracle set is Python's original fit plus every perturbed fit with the same forecast layout.
  * A case is oracle-sensitive only when prophet-rs's noise scale and every compared forecast quantity
  * fall inside that set's range, widened by the strict tolerances, and at least one perturbed fit
- * exists. Indicators are recorded but never forgive a mismatch.
+ * exists. Worker failures block sensitivity. Indicators are recorded but never forgive a mismatch.
  */
 export const judgeOracleSensitivity = (
   differentialCase: DifferentialCase,
@@ -481,7 +484,7 @@ export const judgeOracleSensitivity = (
 
   const variants = perturbed.map((outcome): OracleVariantSummary => {
     if (outcome.status === "failed") {
-      return { perturbation: outcome.perturbation, status: "failed" };
+      return summarizeFailure(outcome);
     }
 
     return sameLayout(rust.forecasts, outcome.forecasts)
@@ -529,7 +532,11 @@ export const judgeOracleSensitivity = (
 
   return {
     originalVerdict,
-    sensitive: oracles.length > 1 && noiseWithinSpread && forecastWithinSpread,
+    sensitive:
+      !perturbed.some(workerFailed) &&
+      oracles.length > 1 &&
+      noiseWithinSpread &&
+      forecastWithinSpread,
     rustNoise,
     noiseSpread,
     noiseWithinSpread,
@@ -571,7 +578,10 @@ export const applyOracleChecks = (
       return result;
     }
 
-    if (perturbed.length !== oraclePerturbations.length) {
+    if (
+      perturbed.length !== oraclePerturbations.length ||
+      new Set(perturbed.map((outcome) => outcome.perturbation)).size !== oraclePerturbations.length
+    ) {
       throw new Error(`Case ${result.caseId} is missing perturbed oracle outcomes`);
     }
 
@@ -586,7 +596,11 @@ export const applyOracleChecks = (
 
     return {
       ...result,
-      verdict: oracleCheck.sensitive ? ("oracle-sensitive" as const) : result.verdict,
+      verdict: perturbed.some(workerFailed)
+        ? ("worker-failed" as const)
+        : oracleCheck.sensitive
+          ? ("oracle-sensitive" as const)
+          : result.verdict,
       oracleCheck,
     };
   });
@@ -717,9 +731,9 @@ export const renderDifferentialMarkdown = (report: DifferentialReport): string =
 
   const oracleChecked = report.results.filter((result) => result.oracleCheck !== undefined);
 
-  const unchecked =
-    report.results.filter((result) => oracleCheckVerdicts.has(result.verdict)).length -
-    oracleChecked.filter((result) => result.verdict !== "oracle-sensitive").length;
+  const unchecked = report.results.filter(
+    (result) => result.oracleCheck === undefined && oracleCheckVerdicts.has(result.verdict),
+  ).length;
 
   const compared = report.results
     .flatMap((result) => (result.differences === undefined ? [] : [result.differences.forecast]))
@@ -779,6 +793,7 @@ export const renderDifferentialMarkdown = (report: DifferentialReport): string =
     `once per one-ulp change: ${oraclePerturbations.map((name) => `\`${name}\``).join(", ")}.`,
     "A case is `oracle-sensitive` only when prophet-rs's noise scale and every forecast quantity lie",
     "within the spread of Python's original and perturbed fits, widened by the strict tolerances.",
+    "A worker crash or timeout in any perturbation yields `worker-failed`.",
     `At most ${maximumOracleChecks} cases are checked per run.`,
     "",
   );

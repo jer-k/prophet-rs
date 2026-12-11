@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import math
+import multiprocessing
 import os
 import runpy
 import signal
@@ -13,10 +15,13 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from multiprocessing.connection import wait
 from pathlib import Path
-from typing import Any
+from tempfile import TemporaryFile
+from typing import Any, TextIO
 
 import numpy as np
+from cmdstanpy.model import CmdStanModel
 import prophet.models
 
 ADAPTERS = Path(__file__).resolve().parent
@@ -36,8 +41,34 @@ class CaseTimeout(Exception):
     """Raised when one case exceeds its wall-clock budget."""
 
 
-def on_timeout(_signal: int, _frame: Any) -> None:
-    raise CaseTimeout(f"Case exceeded {CASE_TIMEOUT_SECONDS} seconds")
+class WorkerFailure(Exception):
+    """A case worker or its optimizer did not exit normally."""
+
+
+def adopt_orphans() -> None:
+    """Let the Linux parent reap CmdStan if its case worker is killed."""
+
+    pr_set_child_subreaper = 36
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def kill_case_group(group: int) -> None:
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def reap_case_group(group: int) -> None:
+    # After the worker is reaped, any remaining children in its group belong to this parent.
+    while True:
+        try:
+            os.waitpid(-group, 0)
+        except ChildProcessError:
+            return
 
 
 def failure(stage: str, error: BaseException) -> dict[str, Any]:
@@ -113,32 +144,79 @@ def perturbed_oracle(perturbation: str) -> Iterator[None]:
         backend.fit = original
 
 
+def case_worker(differential_case: dict[str, Any], output: TextIO) -> None:
+    """Fit in a separate process group and emit one complete outcome."""
+
+    os.setpgid(0, 0)
+
+    # CmdStanPy's optimize() flattens all nonzero exit codes into RuntimeError,
+    # which would also let Prophet retry a signaled L-BFGS run with Newton.
+    original = CmdStanModel._run_cmdstan
+
+    def run_cmdstan(self: CmdStanModel, runset: Any, idx: int, *args: Any, **kwargs: Any) -> None:
+        original(self, runset, idx, *args, **kwargs)
+        returncode = runset._retcode(idx)
+        if returncode < 0:
+            raise WorkerFailure(f"CmdStan terminated by signal {-returncode}")
+
+    CmdStanModel._run_cmdstan = run_cmdstan
+
+    outcome = run_case(differential_case)
+    try:
+        encoded = json.dumps(outcome, allow_nan=False)
+    except ValueError:
+        encoded = json.dumps(failure("predict", ValueError("Prophet returned a non-finite forecast")))
+    output.write(encoded)
+    output.flush()
+
+
 def timed_line(differential_case: dict[str, Any], fields: dict[str, Any]) -> tuple[str, str]:
-    """Run one case under the wall-clock budget and encode its JSON line and status."""
+    """Enforce a wall-clock deadline from outside the fitting process."""
 
     started = time.perf_counter()
-    signal.alarm(CASE_TIMEOUT_SECONDS)
-    try:
-        outcome = run_case(differential_case)
-    except CaseTimeout as error:
-        outcome = failure("unknown", error)
-    finally:
-        signal.alarm(0)
+    with TemporaryFile(mode="w+", encoding="utf-8") as output:
+        worker = multiprocessing.get_context("fork").Process(
+            target=case_worker, args=(differential_case, output))
+        worker.start()
+        group = worker.pid
+        completed = False
+        try:
+            # Set the group from both sides so it exists even if the deadline expires
+            # before the child reaches its first instruction.
+            os.setpgid(group, group)
+            remaining = max(0, CASE_TIMEOUT_SECONDS - (time.perf_counter() - started))
+            completed = bool(wait([worker.sentinel], timeout=remaining))
+            if not completed:
+                outcome = failure("unknown", CaseTimeout(f"Case exceeded {CASE_TIMEOUT_SECONDS} seconds"))
+            else:
+                worker.join()
+                if worker.exitcode != 0:
+                    outcome = failure("unknown", WorkerFailure(f"Case worker exited with code {worker.exitcode}"))
+                else:
+                    output.seek(0)
+                    try:
+                        outcome = json.load(output)
+                    except ValueError:
+                        outcome = failure("unknown", WorkerFailure("Case worker returned no valid outcome"))
+        finally:
+            if not completed or worker.exitcode != 0:
+                kill_case_group(group)
+                worker.join()
+                reap_case_group(group)
+            worker.close()
+
     seconds = time.perf_counter() - started
-    try:
-        line = json.dumps({"caseId": differential_case["id"], **fields, **outcome,
-                           "seconds": seconds}, allow_nan=False)
-    except ValueError:
-        outcome = failure("predict", ValueError("Prophet returned a non-finite forecast"))
-        line = json.dumps({"caseId": differential_case["id"], **fields, **outcome,
-                           "seconds": seconds})
+    line = json.dumps({"caseId": differential_case["id"], **fields, **outcome,
+                       "seconds": seconds}, allow_nan=False)
     return line, f"{outcome['status']} {seconds:.2f}s"
 
 
 def main() -> None:
     logging.getLogger("cmdstanpy").setLevel(logging.ERROR)
     logging.getLogger("prophet").setLevel(logging.ERROR)
-    signal.signal(signal.SIGALRM, on_timeout)
+    if CASE_TIMEOUT_SECONDS <= 0:
+        raise ValueError("Differential case timeout must be positive")
+    adopt_orphans()
 
     with (RUN_DIRECTORY / "cases.json").open(encoding="utf-8") as handle:
         cases = json.load(handle)

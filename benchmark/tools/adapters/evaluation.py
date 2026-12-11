@@ -17,10 +17,8 @@ from custom_metrics import CUSTOM_METRIC_NAMES, per_row_metric
 
 POINT_METRICS = ["mae", "rmse", "smape", "mape"]
 
-# Shared point metrics, then every custom metric.
-PARITY_METRICS = [*POINT_METRICS, "mdape", *CUSTOM_METRIC_NAMES]
-
-PARITY_PHASES = ("evaluation-metrics-monthly", "evaluation-metrics-custom", "evaluation-search-custom")
+# Only metrics both public APIs expose.
+PARITY_METRICS = [*POINT_METRICS, "mdape"]
 
 # Phases timing cross_validation's parallel modes, and the sequential work each one parallelizes.
 PARALLEL_PHASES = {
@@ -91,13 +89,18 @@ def metric_window(case):
     return {"overall": 1, "horizons": 0, "rolling": 0.5}[case["workload"]["metricAggregation"]]
 
 
-def partition(dataset, case, records_frame):
+def partition(dataset, case):
     config = case["workload"]
     count = config.get("holdoutRows", 0)
     ordered = sorted(dataset["observations"], key=lambda row: row["timestamp"])
     development = ordered[:-count] if count else ordered
     holdout = ordered[-count:] if count else []
-    return records_frame(development, include_value=True), records_frame(holdout, include_value=True)
+    return development, holdout
+
+
+def development_frame(dataset, case, records_frame):
+    development, _ = partition(dataset, case)
+    return records_frame(development, include_value=True)
 
 
 def plan(case):
@@ -140,7 +143,7 @@ def cutoff_folds(case, history, fit_model, intervals):
 
 
 def cv(case, dataset, configure_model, fit_model, records_frame, intervals=False, parallel=None):
-    history, _ = partition(dataset, case, records_frame)
+    history = development_frame(dataset, case, records_frame)
     if forecasts_regressors(case):
         return cutoff_folds(case, history, fit_model, intervals)
     config = case["workload"]
@@ -179,7 +182,9 @@ def search(case, dataset, configure_model, fit_model, records_frame, objective="
 
 
 def holdout(case, dataset, configure_model, fit_model, records_frame, selection=None):
-    history, assessment = partition(dataset, case, records_frame)
+    development, holdout_rows = partition(dataset, case)
+    history = records_frame(development, include_value=True)
+    assessment = records_frame(holdout_rows, include_value=True)
     candidates, winner = selection if selection is not None else search(case, dataset, configure_model, fit_model, records_frame)
     request = copy.deepcopy(case)
     if request["workload"]["configuration"]["growth"] != "flat":
@@ -206,6 +211,15 @@ def metrics(result, case, phase, history):
     return performance_metrics(result, metrics=list(CUSTOM_METRIC_NAMES), rolling_window=metric_window(case))
 
 
+def metric_score(value):
+    value = float(value)
+    if math.isfinite(value):
+        return value
+    if math.isnan(value):
+        return "NaN"
+    return "Infinity" if value > 0 else "-Infinity"
+
+
 def metric_parity(result, case):
     """Python's metrics on its own CV rows, with the row order its horizon sort produced.
 
@@ -230,7 +244,7 @@ def metric_parity(result, case):
         if list(scores.columns) != ["horizon", *metrics]:
             raise ValueError("Python dropped a parity metric")
         points = [{"horizon": int(row.horizon) if monthly else int(row.horizon / pd.Timedelta(milliseconds=1)),
-                   "scores": [float(getattr(row, name)) for name in metrics]}
+                   "scores": [metric_score(getattr(row, name)) for name in metrics]}
                   for row in scores.itertuples()]
         evidence.append({"horizon": horizon, "metrics": metrics,
                          "order": [int(index) for index in frame.index], "points": points})
@@ -247,7 +261,7 @@ def operation(case, dataset, phase, configure_model, fit_model, records_frame):
     if phase in ("evaluation-point", "cold-first-evaluation", "evaluation-intervals"):
         return cv(case, dataset, configure_model, fit_model, records_frame, intervals=phase == "evaluation-intervals")
 
-    history, _ = partition(dataset, case, records_frame)
+    history = development_frame(dataset, case, records_frame)
     if phase == "evaluation-input-conversion":
         return history
     cutoffs, horizon = plan(case)
@@ -283,7 +297,7 @@ def operation(case, dataset, phase, configure_model, fit_model, records_frame):
 def prepare_operation(case, dataset, phase, configure_model, fit_model, records_frame):
     """Exclude CV/search setup from independent pure-phase boundaries."""
     if phase in METRIC_PHASES:
-        history, _ = partition(dataset, case, records_frame)
+        history = development_frame(dataset, case, records_frame)
         result = cv(case, dataset, configure_model, fit_model, records_frame)
         return lambda: metrics(result, case, phase, history)
     if phase == "evaluation-holdout":
@@ -320,7 +334,7 @@ def parallel_matches(case, dataset, phase, sequential, configure_model, fit_mode
 
 
 def correctness(case, dataset, configure_model, fit_model, records_frame, run):
-    history, _ = partition(dataset, case, records_frame)
+    history = development_frame(dataset, case, records_frame)
     cutoffs, horizon = plan(case)
     result = cv(case, dataset, configure_model, fit_model, records_frame)
     rows = []
@@ -357,7 +371,7 @@ def correctness(case, dataset, configure_model, fit_model, records_frame, run):
     mae = float(np.mean([abs(row["actual"] - row["predicted"]) for row in rows]))
     evaluation = {"cutoffs": [int(cutoff.value // 1_000_000) for cutoff in cutoffs],
                   "trainingRows": training, "assessmentRows": assessment, "rows": rows, "mae": mae}
-    if any(phase in PARITY_PHASES for phase in case["phases"]):
+    if any(phase in METRIC_PHASES for phase in case["phases"]):
         evaluation["metricParity"] = metric_parity(result, case)
     if "evaluation-metrics-scaled" in case["phases"]:
         evaluation["scaledErrors"] = scaled_errors(history, result, cutoffs)

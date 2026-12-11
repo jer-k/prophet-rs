@@ -1389,7 +1389,7 @@ def main() -> None:
             raise ValueError(f"Unsupported benchmark stage: {stage}")
         print(
             f"{PROTOCOL_PREFIX}"
-            f"{json.dumps(run_worker(Path(sys.argv[2]), int(sys.argv[3]), stage))}"
+            f"{json.dumps(run_worker(Path(sys.argv[2]), int(sys.argv[3]), stage), allow_nan=False)}"
         )
     elif mode == "--cold-evaluation":
         benchmark_case = read_json(Path(sys.argv[2]))

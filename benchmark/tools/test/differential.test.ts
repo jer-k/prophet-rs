@@ -394,7 +394,50 @@ describe("oracle sensitivity", () => {
     expect(() => applyOracleChecks(report, [span], rust, python, [])).toThrow(
       "missing perturbed oracle outcomes",
     );
+
+    const duplicated = perturbedFits([[1.5, 0.3]]).map((outcome): PerturbedOutcome => ({
+      ...outcome,
+      perturbation: "m-up",
+    }));
+    expect(() => applyOracleChecks(report, [span], rust, python, duplicated)).toThrow(
+      "missing perturbed oracle outcomes",
+    );
   });
+
+  it.each(["CaseTimeout", "WorkerFailure"])(
+    "counts a perturbed %s even when the only surviving fit supports sensitivity",
+    (error) => {
+      const rust = [fittedOutcome(1.3, 0.25)];
+      const python = [fittedOutcome(1, 0.1)];
+      const report = buildDifferentialReport("run-1", 60, amd64Oracle, [span], rust, python);
+      const variants = perturbedFits([[1.5, 0.3]]).map((outcome, index): PerturbedOutcome =>
+        index === 0
+          ? outcome
+          : {
+              caseId: outcome.caseId,
+              perturbation: outcome.perturbation,
+              status: "failed",
+              stage: "unknown",
+              error,
+              message: "perturbation worker did not finish",
+              seconds: 1,
+            },
+      );
+
+      expect(report.counts.mismatch).toBe(1);
+
+      const checked = applyOracleChecks(report, [span], rust, python, variants);
+      const result = checked.results[0];
+
+      expect(result?.verdict).toBe("worker-failed");
+      expect(checked.counts["oracle-sensitive"]).toBe(0);
+      expect(checked.counts["worker-failed"]).toBe(1);
+      expect(result?.oracleCheck?.originalVerdict).toBe("mismatch");
+      expect(result?.oracleCheck?.sensitive).toBe(false);
+      expect(result?.oracleCheck?.variants).toHaveLength(8);
+      expect(result?.oracleCheck?.variants[7]).toMatchObject({ status: "failed", error });
+    },
+  );
 
   it("decodes perturbed outcomes and rejects unknown perturbations", () => {
     const [first] = perturbedFits([[1, 0.1]]);

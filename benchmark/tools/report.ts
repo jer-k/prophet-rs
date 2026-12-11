@@ -21,7 +21,12 @@ import {
 } from "./uncertainty.ts";
 
 // Evaluation phases whose cases gate prophet-rs's metrics on Python's own CV rows.
-const metricParityPhases: ReadonlySet<BenchmarkPhase> = new Set(["evaluation-metrics-monthly"]);
+const metricParityPhases: ReadonlySet<BenchmarkPhase> = new Set([
+  "evaluation-metrics",
+  "evaluation-metrics-monthly",
+  "evaluation-metrics-custom",
+  "evaluation-metrics-scaled",
+]);
 
 const metricParityFailure = (
   aggregation: string,

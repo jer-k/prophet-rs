@@ -113,18 +113,23 @@ because simulated trend changes start after the history.
 
 ## Diagnostics
 
-The evaluation plan, point and interval timings include adapter input conversion. Each
-point or interval CV call converts history and builds the cutoff plan once, including cold
-evaluation. Both cross-validation APIs fit each training prefix using its own target scale. Python's timing
-also includes the full-history fit required by its public API. Python uses vectorized
+The evaluation plan, point and interval timings include adapter input conversion. The
+input conversion phase converts the development history once. Python builds a holdout frame
+when the holdout operation needs it. Each point or interval CV call converts history and
+builds the cutoff plan once, including cold evaluation. Both cross-validation APIs fit each
+training prefix using its own target scale. Python's timing also includes the full-history fit
+required by its public API. Python uses vectorized
 intervals and Rust uses scalar intervals. The gate checks fold, row and actual identities,
 point agreement, and finite, ordered interval bounds.
 
 `evaluation-metrics` and `evaluation-metrics-monthly` time built-in metrics on precomputed CV
 rows. Python requests MAE, RMSE, SMAPE and MAPE. Rust's public metric operation also calculates
-MSE and MDAPE. For metric parity, the report sends Python's rows to Rust in the order Python's
-horizon sort produced and compares MAE, RMSE, SMAPE, MDAPE and MAPE exactly for each horizon unit.
-Both libraries omit MAPE if any absolute actual is below `1e-8`.
+MSE and MDAPE. Every metric-timing case must supply metric parity evidence in each
+independent correctness run. The report sends Python's rows to Rust in the order Python's
+horizon sort produced and compares MAE, RMSE, SMAPE, MDAPE and MAPE exactly for both elapsed
+and calendar-month horizons. Both libraries omit MAPE if any absolute actual is below `1e-8`.
+The verifier compares non-finite scores by their explicit JSON string values `"NaN"`,
+`"Infinity"`, and `"-Infinity"`. Missing or mismatched evidence makes the case ineligible for timing.
 
 ## Timing, memory and provenance
 
