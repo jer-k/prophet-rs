@@ -113,8 +113,9 @@ because simulated trend changes start after the history.
 
 ## Diagnostics
 
-The evaluation plan, point and interval timings include adapter input conversion. Both
-cross-validation APIs fit each training prefix using its own target scale. Python's timing
+The evaluation plan, point and interval timings include adapter input conversion. Each
+point or interval CV call converts history and builds the cutoff plan once, including cold
+evaluation. Both cross-validation APIs fit each training prefix using its own target scale. Python's timing
 also includes the full-history fit required by its public API. Python uses vectorized
 intervals and Rust uses scalar intervals. The gate checks fold, row and actual identities,
 point agreement, and finite, ordered interval bounds.
@@ -122,14 +123,16 @@ point agreement, and finite, ordered interval bounds.
 `evaluation-metrics` and `evaluation-metrics-monthly` time built-in metrics on precomputed CV
 rows. Python requests MAE, RMSE, SMAPE and MAPE. Rust's public metric operation also calculates
 MSE and MDAPE. For metric parity, the report sends Python's rows to Rust in the order Python's
-horizon sort produced and compares MAE, RMSE, SMAPE and MDAPE exactly for each horizon unit.
+horizon sort produced and compares MAE, RMSE, SMAPE, MDAPE and MAPE exactly for each horizon unit.
+Both libraries omit MAPE if any absolute actual is below `1e-8`.
 
 ## Timing, memory and provenance
 
 The Rust adapter measures the documented public API from a locked release build.
 Rust uses `std::time::Instant` and Python uses `perf_counter_ns`. Fresh-process timings include
-process startup and protocol output. Each independent run has its own process. Fresh Rust
-workers receive one case declaration.
+process startup, reading and parsing the case and dataset files, and protocol output. Each
+independent run has its own process. Both adapters read the same single-case declaration file,
+which the harness writes before starting the workers.
 
 Raw repetitions retain independent-run identities. Reports aggregate medians, p90, extrema and
 counts; small samples do not establish stable tails. Absolute timings are descriptive, with no

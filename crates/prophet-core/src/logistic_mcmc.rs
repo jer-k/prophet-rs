@@ -9,8 +9,8 @@ use crate::additional_features::{
 use crate::logistic_map::{LogisticMapModel, LogisticParameters, prepare_logistic_fit};
 use crate::mixed_map::ComponentMode;
 use crate::mixed_mcmc::{
-  McmcDiagnostics, McmcError, McmcSettings, changing_trend_draw_width, check_posterior_size,
-  restore_features, sample_posterior,
+  McmcDiagnostics, McmcError, McmcSettings, PosteriorInitialState, changing_trend_draw_width,
+  check_posterior_size, restore_features, sample_posterior,
 };
 use crate::piecewise_map::{MapFitSummary, MapTermination, map_objective_error};
 use crate::seasonality::SeasonalitySpec;
@@ -73,7 +73,10 @@ pub fn fit_logistic_mcmc(
     scaling_mode,
   )?;
   let make_objective = || prepared.objective(column_modes, changepoint_prior_scale);
-  let objective = make_objective().map_err(map_objective_error)?;
+  let initial = {
+    let objective = make_objective().map_err(map_objective_error)?;
+    PosteriorInitialState::new(&objective, warm_start)
+  };
   let scale = prepared.scaling.scale;
 
   // Python folds the private zero-time delta into the rate and leaves the offset unchanged.
@@ -97,7 +100,7 @@ pub fn fit_logistic_mcmc(
     Ok(())
   };
 
-  let posterior = sample_posterior(&objective, settings, warm_start, width, restore, || {
+  let posterior = sample_posterior(initial, settings, width, restore, || {
     let objective = make_objective()?;
 
     Ok(move |state: &[f64]| objective.evaluate_posterior(state))

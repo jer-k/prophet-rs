@@ -173,6 +173,8 @@ fn run_parallel_chains(
   threads: usize,
   run: impl Fn(SimulationRng) -> Result<NutsChain, NutsError> + Sync,
 ) -> Result<Vec<NutsChain>, NutsError> {
+  use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
   let worker_size = streams.len().div_ceil(threads);
   let run_chunk = &|chunk: &[SimulationRng]| {
     chunk
@@ -197,14 +199,18 @@ fn run_parallel_chains(
     }
 
     // If spawning failed, finish the started workers before running the rest on this thread.
-    let local = (pending.len() <= worker_size).then(|| run_chunk(pending));
+    let local =
+      (pending.len() <= worker_size).then(|| catch_unwind(AssertUnwindSafe(|| run_chunk(pending))));
     let completed: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
 
     let mut chains = Vec::with_capacity(streams.len());
     for result in completed {
-      chains.extend(result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?);
+      chains.extend(result.unwrap_or_else(|panic| resume_unwind(panic))?);
     }
-    chains.extend(local.unwrap_or_else(|| run_chunk(pending))?);
+    chains.extend(match local {
+      Some(result) => result.unwrap_or_else(|panic| resume_unwind(panic))?,
+      None => run_chunk(pending)?,
+    });
 
     Ok(chains)
   })

@@ -163,7 +163,7 @@ pub fn metric_parity(request: MetricRequest) -> Result<Option<String>> {
       )));
     }
 
-    const SHARED: [&str; 4] = ["mae", "rmse", "smape", "mdape"];
+    const SHARED: [&str; 5] = ["mae", "rmse", "smape", "mdape", "mape"];
     const UNSUPPORTED: [&str; 8] = [
       "pinball75",
       "root_mse",
@@ -187,12 +187,12 @@ pub fn metric_parity(request: MetricRequest) -> Result<Option<String>> {
         )));
       }
     }
-    let [Some(mae), Some(rmse), Some(smape), Some(mdape)] = columns else {
+    if columns[..4].contains(&None) {
       return Ok(Some(format!(
         "{} is missing shared metrics",
         evidence.horizon
       )));
-    };
+    }
 
     let mut indexes = evidence.order.clone();
     indexes.sort_unstable();
@@ -231,13 +231,26 @@ pub fn metric_parity(request: MetricRequest) -> Result<Option<String>> {
       if expected.scores.len() != evidence.metrics.len() {
         return Ok(Some("invalid Python metric projection".into()));
       }
-      let computed = [score.mae, score.rmse, score.smape, score.mdape];
-      for ((metric, rust), column) in SHARED
-        .into_iter()
-        .zip(computed)
-        .zip([mae, rmse, smape, mdape])
-      {
-        let python = expected.scores[column];
+      let computed = [
+        Some(score.mae),
+        Some(score.rmse),
+        Some(score.smape),
+        Some(score.mdape),
+        score.mape,
+      ];
+      for ((metric, rust), column) in SHARED.into_iter().zip(computed).zip(columns) {
+        let (rust, python) = match (rust, column) {
+          (Some(rust), Some(column)) => (rust, expected.scores[column]),
+          (None, None) => continue,
+          (Some(_), None) => return Ok(Some(format!("{} is missing {metric}", evidence.horizon))),
+          (None, Some(_)) => {
+            return Ok(Some(format!(
+              "{} has unexpected {metric}",
+              evidence.horizon
+            )));
+          }
+        };
+
         if rust.to_bits() != python.to_bits() {
           return Ok(Some(format!(
             "prophet-rs {} {metric} at horizon {} differs from Python: {rust:.17e} vs {python:.17e}",
@@ -261,6 +274,43 @@ mod tests {
   use super::*;
 
   #[test]
+  fn checks_mape_exactly_when_prophet_reports_it() {
+    let check = |actual: f64, mape: Option<f64>| {
+      let mut metrics = vec!["mae", "rmse", "smape", "mdape"];
+      let mut scores = vec![0.0; metrics.len()];
+      if let Some(mape) = mape {
+        metrics.push("mape");
+        scores.push(mape);
+      }
+
+      let request = serde_json::from_value(json!({
+        "aggregation": "overall",
+        "evaluation": {
+          "rows": [{ "cutoff": 0, "timestamp": crate::input::DAY_MS, "actual": actual, "predicted": actual }],
+          "metricParity": [
+            { "horizon": "duration", "order": [0], "metrics": metrics,
+              "points": [{ "horizon": crate::input::DAY_MS, "scores": scores }] },
+            { "horizon": "calendar-month", "order": [0], "metrics": metrics,
+              "points": [{ "horizon": 0, "scores": scores }] }
+          ],
+        },
+      })).unwrap();
+
+      metric_parity(request).unwrap()
+    };
+
+    assert_eq!(check(1e-8, Some(0.0)), None);
+    assert!(
+      check(1e-8, Some(f64::EPSILON))
+        .unwrap()
+        .contains("mape at horizon")
+    );
+    assert!(check(1e-8, None).unwrap().contains("missing mape"));
+    assert_eq!(check(-1e-9, None), None);
+    assert!(check(-1e-9, Some(0.0)).unwrap().contains("unexpected mape"));
+  }
+
+  #[test]
   fn requires_each_shared_metric_in_both_horizon_units() {
     let check = |elapsed: &[&str], monthly: Option<&[&str]>| {
       let evidence = |horizon, value, metrics: &[&str]| {
@@ -274,7 +324,7 @@ mod tests {
       let request = serde_json::from_value(json!({
         "aggregation": "overall",
         "evaluation": {
-          "rows": [{ "cutoff": 0, "timestamp": DAY, "actual": 2.0, "predicted": 2.0 }],
+          "rows": [{ "cutoff": 0, "timestamp": DAY, "actual": 1e-9, "predicted": 1e-9 }],
           "metricParity": projections,
         },
       }))

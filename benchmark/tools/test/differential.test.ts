@@ -128,6 +128,26 @@ describe("differential judging", () => {
 });
 
 describe("differential reports", () => {
+  it("counts worker crashes and deadlines even if the other model fails", () => {
+    for (const [rust, python] of [
+      [failed("WorkerFailure"), failed("ValueError")],
+      [failed("CaseTimeout"), failed("ValueError")],
+      [failed("FittingError"), failed("CaseTimeout")],
+    ] as const) {
+      const report = buildDifferentialReport("run-1", 60, amd64Oracle, [carrier], [rust], [python]);
+      const result = judgeCase(carrier, rust, python);
+
+      expect(result.verdict).toBe("worker-failed");
+      expect(failingVerdicts.has(result.verdict)).toBe(true);
+      expect(Object.entries(report.counts)).toContainEqual(["worker-failed", 1]);
+      expect(report.counts["both-failed"]).toBe(0);
+    }
+
+    const crash = { ...failed("WorkerFailure"), stage: "unknown" };
+
+    expect(parseOutcomeLines(JSON.stringify(crash))).toEqual([crash]);
+  });
+
   it("counts verdicts and renders failures with a replay command", () => {
     const report = buildDifferentialReport(
       "run-1",

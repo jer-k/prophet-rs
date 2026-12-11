@@ -616,7 +616,7 @@ fn restoration_difference(expected: &[Point], actual: &[Point]) -> Result<f64> {
   )
 }
 
-pub fn correctness(case: &Case, case_json: &str, dataset: &Dataset, run: usize) -> Result<Value> {
+pub fn correctness(case: &Case, case_path: &str, dataset: &Dataset, run: usize) -> Result<Value> {
   let input = Input::new(dataset)?;
   let options = case.workload.options(&input.history.timestamps)?;
   let model = options.fit(&input.history.rows(), &input.values)?;
@@ -653,7 +653,7 @@ pub fn correctness(case: &Case, case_json: &str, dataset: &Dataset, run: usize) 
     .absolute;
   let fresh_points: Vec<Point> = serde_json::from_value(fresh(
     case,
-    case_json,
+    case_path,
     "--verify-restored",
     Some(&serialized),
   )?)?;
@@ -684,7 +684,7 @@ pub fn correctness(case: &Case, case_json: &str, dataset: &Dataset, run: usize) 
     let bounds = sample(&model)?;
     let fresh_bounds: Vec<Bounds> = serde_json::from_value(fresh(
       case,
-      case_json,
+      case_path,
       "--verify-restored-uncertainty",
       Some(&serialized),
     )?)?;

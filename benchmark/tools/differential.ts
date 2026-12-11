@@ -39,7 +39,7 @@ const FittedOutcomeSchema = Schema.Struct({
 const FailedOutcomeSchema = Schema.Struct({
   caseId: Schema.String,
   status: Schema.Literal("failed"),
-  stage: Schema.Literals(["fit", "predict"]),
+  stage: Schema.Literals(["fit", "predict", "unknown"]),
   error: Schema.String,
   reason: Schema.optionalKey(Schema.String),
 
@@ -49,7 +49,7 @@ const FailedOutcomeSchema = Schema.Struct({
   seconds: NonNegativeFinite,
 });
 
-/** A failed fit or prediction, with its error tag, typed reason and bounded message. */
+/** A failed model operation or worker, with its error tag and bounded message. */
 export type DifferentialFailure = typeof FailedOutcomeSchema.Type;
 
 /** What one implementation returned for one case. */
@@ -134,8 +134,7 @@ export const defaultDifferentialTolerances: DifferentialTolerances = {
 };
 
 /**
- * How a case was judged. Only `mismatch`, `incomparable` and `prophet-rs-failed` count as parity
- * failures; the rest are agreement, triaged divergence, or oracle sensitivity.
+ * How a case was judged. See `failingVerdicts` for verdicts that count as failures.
  *
  * When forecasts differ, the fitted noise scales decide. Both are MAP estimates of the residual
  * scale in target units, so equal noise means both libraries explain the training data equally
@@ -155,6 +154,7 @@ export const defaultDifferentialTolerances: DifferentialTolerances = {
  * - `prophet-rs-failed`: Python fitted and prophet-rs failed for a reason other than input validation.
  * - `prophet-rs-rejected`: Python fitted and prophet-rs rejected the input as invalid.
  * - `python-failed`: prophet-rs fitted and Python failed.
+ * - `worker-failed`: a worker failed to report an outcome or a case exceeded its deadline.
  * - `both-failed`: neither implementation fitted.
  */
 export type DifferentialVerdict =
@@ -168,16 +168,19 @@ export type DifferentialVerdict =
   | "prophet-rs-failed"
   | "prophet-rs-rejected"
   | "python-failed"
+  | "worker-failed"
   | "both-failed";
 
-/** Verdicts that indicate a prophet-rs parity gap rather than agreement or triaged divergence. */
+/** Verdicts that count toward the differential failure total. */
 export const failingVerdicts: ReadonlySet<DifferentialVerdict> = new Set([
   "mismatch",
   "incomparable",
   "prophet-rs-failed",
+  "worker-failed",
 ]);
 
 const verdictOrder: ReadonlyArray<DifferentialVerdict> = [
+  "worker-failed",
   "mismatch",
   "oracle-sensitive",
   "incomparable",
@@ -360,6 +363,10 @@ const forecastVerdict = (
   return gap < -tolerances.noise ? "python-worse-fit" : "equivalent-fit";
 };
 
+const workerFailed = (outcome: DifferentialOutcome): boolean =>
+  outcome.status === "failed" &&
+  (outcome.error === "WorkerFailure" || outcome.error === "CaseTimeout");
+
 /** Judge one case from both implementations' outcomes. */
 export const judgeCase = (
   differentialCase: DifferentialCase,
@@ -375,6 +382,10 @@ export const judgeCase = (
     rust: summarize(rust),
     python: summarize(python),
   };
+
+  if (workerFailed(rust) || workerFailed(python)) {
+    return { ...base, verdict: "worker-failed" };
+  }
 
   if (rust.status === "failed" || python.status === "failed") {
     const verdict: DifferentialVerdict =
@@ -655,6 +666,7 @@ const countVerdicts = (
     "prophet-rs-failed": 0,
     "prophet-rs-rejected": 0,
     "python-failed": 0,
+    "worker-failed": 0,
     "both-failed": 0,
   };
 

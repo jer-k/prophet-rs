@@ -205,7 +205,8 @@ pub fn fit_mixed_mcmc(
       )
       .map_err(map_objective_error)?;
 
-      sample_posterior(&objective, settings, warm_start, width, restore, || {
+      let initial = PosteriorInitialState::new(&objective, warm_start);
+      sample_posterior(initial, settings, width, restore, || {
         Ok(|state: &[f64]| objective.evaluate_posterior(state))
       })?
     }
@@ -220,7 +221,8 @@ pub fn fit_mixed_mcmc(
       )
       .map_err(map_objective_error)?;
 
-      sample_posterior(&objective, settings, warm_start, width, restore, || {
+      let initial = PosteriorInitialState::new(&objective, warm_start);
+      sample_posterior(initial, settings, width, restore, || {
         Ok(|state: &[f64]| objective.evaluate_posterior(state))
       })?
     }
@@ -265,12 +267,26 @@ pub(crate) struct SampledPosterior {
   pub(crate) diagnostics: McmcDiagnostics,
 }
 
-/// Run CmdStan's default sampler from Prophet's initialization or a warm start, restore each
-/// draw with `restore`, and pool the chains in Python's order.
+/// The sampler's starting coordinates and the noise coordinate needed to restore draws.
+pub(crate) struct PosteriorInitialState {
+  state: Vec<f64>,
+  sigma_index: usize,
+}
+
+impl PosteriorInitialState {
+  pub(crate) fn new(objective: &impl StanMapObjective, warm_start: Option<&WarmStart>) -> Self {
+    let (state, _) = initial_state(objective, warm_start);
+    Self {
+      state,
+      sigma_index: objective.sigma_index(),
+    }
+  }
+}
+
+/// Run CmdStan's default sampler, restore each draw, and pool the chains in Python's order.
 pub(crate) fn sample_posterior<F>(
-  objective: &impl StanMapObjective,
+  initial: PosteriorInitialState,
   settings: McmcSettings,
-  warm_start: Option<&WarmStart>,
   width: usize,
   restore: impl Fn(&[f64], usize, &mut Vec<f64>) -> Result<(), McmcError>,
   make_evaluator: impl Fn() -> Result<F, MapObjectiveError> + Sync,
@@ -279,11 +295,9 @@ where
   F: Fn(&[f64]) -> Result<LogDensityEvaluation, MapObjectiveError>,
 {
   let nuts = NutsSettings::cmdstan(settings.warmup, settings.draws);
-  let (initial, _) = initial_state(objective, warm_start);
-  let sigma_index = objective.sigma_index();
 
   let chains = sample_nuts(
-    &initial,
+    &initial.state,
     settings.chains,
     settings.seed,
     nuts,
@@ -297,8 +311,8 @@ where
   for chain in &chains {
     let mut restored = Vec::with_capacity(settings.draws * width);
 
-    for state in chain.draws.chunks_exact(initial.len()) {
-      restore(state, sigma_index, &mut restored)?;
+    for state in chain.draws.chunks_exact(initial.state.len()) {
+      restore(state, initial.sigma_index, &mut restored)?;
     }
 
     if restored.len() != settings.draws * width {

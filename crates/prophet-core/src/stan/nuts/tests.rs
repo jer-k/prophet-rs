@@ -9,6 +9,29 @@ use crate::stan::optimizer::LogDensityEvaluation;
 
 type Density = Result<LogDensityEvaluation, MapObjectiveError>;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_chains_report_an_earlier_error_before_a_local_panic() {
+  use crate::simulation_rng::SimulationRng;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let streams = [SimulationRng::new(1), SimulationRng::new(2)];
+  let first = streams[0].clone().uniform();
+  let ran_local = AtomicBool::new(false);
+
+  let result = super::run_parallel_chains(&streams, 2, |mut stream| {
+    if stream.uniform() == first {
+      return Err(NutsError::MetricOverflow);
+    }
+
+    ran_local.store(true, Ordering::Relaxed);
+    panic!("second chain panicked");
+  });
+
+  assert!(ran_local.load(Ordering::Relaxed));
+  assert!(matches!(result, Err(NutsError::MetricOverflow)));
+}
+
 fn sample_nuts(
   initial: &[f64],
   chains: usize,

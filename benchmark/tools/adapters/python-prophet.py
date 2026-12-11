@@ -87,14 +87,13 @@ def load_dataset(benchmark_case: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def select_cases(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Apply the optional comma-separated case selection."""
+def select_cases(cases: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+    """Select cases by ID while keeping each case's catalog position."""
 
     selection = os.environ.get("BENCHMARK_CASE_IDS", "").strip()
-    if not selection:
-        return cases
     selected = {value.strip() for value in selection.split(",")}
-    return [case for case in cases if case.get("id") in selected]
+    return [(index, case) for index, case in enumerate(cases)
+            if not selection or case.get("id") in selected]
 
 
 def records_frame(rows: list[dict[str, Any]], include_value: bool) -> pd.DataFrame:
@@ -808,7 +807,8 @@ def uncertainty_digest(result: Any) -> str:
     return digest.hexdigest()
 
 
-def assert_uncertainty(model: Prophet, frame: pd.DataFrame, benchmark_case: dict[str, Any]) -> dict[str, Any]:
+def assert_uncertainty(model: Prophet, frame: pd.DataFrame, benchmark_case: dict[str, Any],
+                       case_path: Path) -> dict[str, Any]:
     """Check finite dimensions, exact same-draw quantiles, and persisted public replay."""
 
     controls = benchmark_case["workload"]["uncertainty"]
@@ -848,7 +848,7 @@ def assert_uncertainty(model: Prophet, frame: pd.DataFrame, benchmark_case: dict
                 raise ValueError("Seeded interval replay changed after model reload")
     if persists_model(benchmark_case):
         verified = subprocess.run(
-            [sys.executable, str(ADAPTER_PATH), "--verify-uncertainty", benchmark_case["id"]],
+            [sys.executable, str(ADAPTER_PATH), "--verify-uncertainty", str(case_path)],
             input=json.dumps({"model": model_to_json(model), "expected": uncertainty_digest(original)}),
             text=True, capture_output=True, timeout=benchmark_case["timeoutSeconds"], check=False,
         )
@@ -901,7 +901,7 @@ def assert_anomalies(training: pd.DataFrame, frame: pd.DataFrame, benchmark_case
 
 
 def correctness_projection(
-    benchmark_case: dict[str, Any], dataset: dict[str, Any], run: int
+    benchmark_case: dict[str, Any], case_path: Path, dataset: dict[str, Any], run: int
 ) -> dict[str, Any]:
     """Produce untimed public correctness evidence for one independent run."""
 
@@ -915,7 +915,7 @@ def correctness_projection(
     assert_metadata(benchmark_case, metadata, len(training))
     if persists_model(benchmark_case):
         verified = subprocess.run(
-            [sys.executable, str(ADAPTER_PATH), "--verify-restored", benchmark_case["id"]],
+            [sys.executable, str(ADAPTER_PATH), "--verify-restored", str(case_path)],
             input=json.dumps({
                 "model": model_to_json(model),
                 "forecasts": projections,
@@ -930,7 +930,7 @@ def correctness_projection(
             raise ValueError(verified.stderr or verified.stdout or "Fresh-process restoration failed")
 
     uncertainty = benchmark_case["workload"].get("uncertainty")
-    uncertainty_evidence = (assert_uncertainty(model, prediction_frame, benchmark_case)
+    uncertainty_evidence = (assert_uncertainty(model, prediction_frame, benchmark_case, case_path)
                             if uncertainty is not None else None)
     anomaly_evidence = (assert_anomalies(training, prediction_frame, benchmark_case,
                                          uncertainty_evidence["intervals"])
@@ -1030,7 +1030,7 @@ def measure(
 
 
 def process_samples(
-    benchmark_case: dict[str, Any], mode: str, serialized_model: str | None = None
+    benchmark_case: dict[str, Any], case_path: Path, mode: str, serialized_model: str | None = None
 ) -> list[int]:
     """Measure fresh Python startup through cold or restored prediction output."""
 
@@ -1038,7 +1038,7 @@ def process_samples(
     for _ in range(benchmark_case["measuredIterations"]):
         started = time.perf_counter_ns()
         child = subprocess.run(
-            [sys.executable, str(ADAPTER_PATH), mode, benchmark_case["id"]],
+            [sys.executable, str(ADAPTER_PATH), mode, str(case_path)],
             input=serialized_model,
             capture_output=True,
             text=True,
@@ -1055,6 +1055,7 @@ def process_samples(
 
 def measurement_for_phase(
     benchmark_case: dict[str, Any],
+    case_path: Path,
     dataset: dict[str, Any],
     run: int,
     phase: str,
@@ -1063,7 +1064,7 @@ def measurement_for_phase(
 
     if benchmark_case["workload"]["kind"] == "evaluation":
         if phase == "cold-first-evaluation":
-            samples = process_samples(benchmark_case, "--cold-evaluation")
+            samples = process_samples(benchmark_case, case_path, "--cold-evaluation")
         else:
             operation = evaluation_work.prepare_operation(
                 benchmark_case, dataset, phase, configure_model, fit_model, records_frame)
@@ -1098,21 +1099,21 @@ def measurement_for_phase(
             return fitted.predict(converted_prediction)
         samples = measure(benchmark_case, convert_fit_predict)
     elif phase == "cold-first-forecast":
-        samples = process_samples(benchmark_case, "--cold")
+        samples = process_samples(benchmark_case, case_path, "--cold")
     elif phase == "model-json-encode":
         samples = measure(benchmark_case, lambda: model_to_json(model))
     elif phase == "model-json-decode":
         samples = measure(benchmark_case, lambda: model_from_json(serialized))
     elif phase == "fresh-process-restored-predict":
-        samples = process_samples(benchmark_case, "--restored", serialized)
+        samples = process_samples(benchmark_case, case_path, "--restored", serialized)
     elif phase == "uncertainty-input-conversion":
         samples = measure(benchmark_case, lambda: prepare_input(dataset))
     elif phase == "warm-uncertainty":
         samples = measure(benchmark_case, lambda: run_uncertainty(model, prediction_frame, benchmark_case))
     elif phase == "cold-first-uncertainty":
-        samples = process_samples(benchmark_case, "--cold-uncertainty")
+        samples = process_samples(benchmark_case, case_path, "--cold-uncertainty")
     elif phase == "fresh-process-restored-uncertainty":
-        samples = process_samples(benchmark_case, "--restored-uncertainty", serialized)
+        samples = process_samples(benchmark_case, case_path, "--restored-uncertainty", serialized)
     elif phase == "warm-anomalies":
         samples = measure(benchmark_case, lambda: run_anomalies(training, benchmark_case))
     elif phase == "warm-start-fit":
@@ -1139,37 +1140,28 @@ def measurement_for_phase(
     }
 
 
-def find_case(case_id: str) -> dict[str, Any]:
-    """Find one declared case or fail explicitly."""
-
-    for benchmark_case in load_cases():
-        if benchmark_case.get("id") == case_id:
-            return benchmark_case
-    raise ValueError(f"Unknown benchmark case: {case_id}")
-
-
-def run_worker(case_id: str, run: int, stage: str = "all") -> dict[str, Any]:
+def run_worker(case_path: Path, run: int, stage: str = "all") -> dict[str, Any]:
     """Run correctness, timing, or both in one independent process."""
 
-    benchmark_case = find_case(case_id)
+    benchmark_case = read_json(case_path)
     dataset = load_dataset(benchmark_case)
     result: dict[str, Any] = {"measurements": []}
     if stage != "timing":
         result["correctness"] = (evaluation_work.correctness(benchmark_case, dataset, configure_model, fit_model, records_frame, run)
                                  if benchmark_case["workload"]["kind"] == "evaluation"
-                                 else correctness_projection(benchmark_case, dataset, run))
+                                 else correctness_projection(benchmark_case, case_path, dataset, run))
     if stage != "correctness":
         result["measurements"] = [
-            measurement_for_phase(benchmark_case, dataset, run, phase)
+            measurement_for_phase(benchmark_case, case_path, dataset, run, phase)
             for phase in benchmark_case["phases"]
         ]
     return result
 
 
-def run_cold_worker(case_id: str, uncertainty: bool = False) -> None:
+def run_cold_worker(case_path: Path, uncertainty: bool = False) -> None:
     """Execute cold conversion, fit, prediction, and protocol output."""
 
-    benchmark_case = find_case(case_id)
+    benchmark_case = read_json(case_path)
     dataset = load_dataset(benchmark_case)
     training, prediction_frame = prepare_input(dataset)
     model = fit_model(training, benchmark_case)
@@ -1183,10 +1175,10 @@ def run_cold_worker(case_id: str, uncertainty: bool = False) -> None:
     print(f'{PROTOCOL_PREFIX}{{"status":"passed"}}')
 
 
-def run_restored_worker(case_id: str, verify: bool = False, uncertainty: bool = False, verify_uncertainty: bool = False) -> None:
+def run_restored_worker(case_path: Path, verify: bool = False, uncertainty: bool = False, verify_uncertainty: bool = False) -> None:
     """Decode a persisted model and predict in a fresh process without fitting."""
 
-    benchmark_case = find_case(case_id)
+    benchmark_case = read_json(case_path)
     dataset = load_dataset(benchmark_case)
     serialized = sys.stdin.read()
     verification = json.loads(serialized) if (verify or verify_uncertainty) else None
@@ -1307,7 +1299,7 @@ def run_coordinator() -> None:
     cases = (
         selected
         if eligible_ids is None
-        else [case for case in selected if case["id"] in eligible_ids]
+        else [(index, case) for index, case in selected if case["id"] in eligible_ids]
     )
     measurements: list[dict[str, Any]] = []
     correctness: list[dict[str, Any]] = (
@@ -1316,7 +1308,9 @@ def run_coordinator() -> None:
     failures: list[dict[str, Any]] = (
         [] if previous is None else list(previous["failures"])
     )
-    for benchmark_case in cases:
+    case_directory = Path(os.environ.get("BENCHMARK_CASE_DIRECTORY", "/results/case-inputs"))
+    for index, benchmark_case in cases:
+        case_path = case_directory / f"{index}.json"
         for run in range(benchmark_case["independentRuns"]):
             try:
                 worker = subprocess.run(
@@ -1324,7 +1318,7 @@ def run_coordinator() -> None:
                         sys.executable,
                         str(ADAPTER_PATH),
                         "--worker",
-                        benchmark_case["id"],
+                        str(case_path),
                         str(run),
                         stage,
                     ],
@@ -1389,27 +1383,27 @@ def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "--coordinator"
     if mode == "--worker":
         if len(sys.argv) not in (4, 5):
-            raise ValueError("Worker requires case id, run index, and optional stage")
+            raise ValueError("Worker requires case path, run index, and optional stage")
         stage = sys.argv[4] if len(sys.argv) == 5 else "all"
         if stage not in ("all", "correctness", "timing"):
             raise ValueError(f"Unsupported benchmark stage: {stage}")
         print(
             f"{PROTOCOL_PREFIX}"
-            f"{json.dumps(run_worker(sys.argv[2], int(sys.argv[3]), stage))}"
+            f"{json.dumps(run_worker(Path(sys.argv[2]), int(sys.argv[3]), stage))}"
         )
     elif mode == "--cold-evaluation":
-        benchmark_case = find_case(sys.argv[2])
+        benchmark_case = read_json(Path(sys.argv[2]))
         dataset = load_dataset(benchmark_case)
         evaluation_work.operation(benchmark_case, dataset, "evaluation-point", configure_model, fit_model, records_frame)
         print(f'{PROTOCOL_PREFIX}{{"status":"passed"}}')
     elif mode in ("--cold", "--cold-uncertainty"):
         if len(sys.argv) != 3:
-            raise ValueError("Cold worker requires case id")
-        run_cold_worker(sys.argv[2], uncertainty=mode == "--cold-uncertainty")
+            raise ValueError("Cold worker requires case path")
+        run_cold_worker(Path(sys.argv[2]), uncertainty=mode == "--cold-uncertainty")
     elif mode in ("--restored", "--verify-restored", "--restored-uncertainty", "--verify-uncertainty"):
         if len(sys.argv) != 3:
-            raise ValueError("Restored worker requires case id")
-        run_restored_worker(sys.argv[2], verify=mode == "--verify-restored",
+            raise ValueError("Restored worker requires case path")
+        run_restored_worker(Path(sys.argv[2]), verify=mode == "--verify-restored",
                             uncertainty=mode in ("--restored-uncertainty", "--verify-uncertainty"),
                             verify_uncertainty=mode == "--verify-uncertainty")
     else:

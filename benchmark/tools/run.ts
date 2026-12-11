@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { cpus, platform, release } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -220,6 +220,7 @@ const main = async (): Promise<void> => {
       resolve(benchmarkRoot, "tools/adapters/python-prophet.py"),
       resolve(benchmarkRoot, "tools/catalog.ts"),
       resolve(benchmarkRoot, "tools/case.ts"),
+      resolve(benchmarkRoot, "tools/run.ts"),
       resolve(benchmarkRoot, "tools/report.ts"),
       resolve(benchmarkRoot, "tools/report-cli.ts"),
       resolve(benchmarkRoot, "tools/adapters/evaluation.py"),
@@ -325,12 +326,23 @@ const main = async (): Promise<void> => {
       ...overrides,
     });
 
-  runService("prophet-rs-benchmark", { BENCHMARK_STAGE: "correctness" });
-  runService("python-prophet-benchmark", { BENCHMARK_STAGE: "correctness" });
-  runService("benchmark-report", { BENCHMARK_REPORT_MODE: "eligibility" });
-  runService("prophet-rs-benchmark", { BENCHMARK_STAGE: "timing" });
-  runService("python-prophet-benchmark", { BENCHMARK_STAGE: "timing" });
-  runService("benchmark-report", { BENCHMARK_REPORT_MODE: "final" });
+  const caseDirectory = resolve(runDirectory, "case-inputs");
+  await mkdir(caseDirectory);
+  try {
+    // Both adapters read the same declaration bytes in fresh processes.
+    for (const [index, benchmarkCase] of cases.entries()) {
+      await writeFile(resolve(caseDirectory, `${index}.json`), JSON.stringify(benchmarkCase));
+    }
+
+    runService("prophet-rs-benchmark", { BENCHMARK_STAGE: "correctness" });
+    runService("python-prophet-benchmark", { BENCHMARK_STAGE: "correctness" });
+    runService("benchmark-report", { BENCHMARK_REPORT_MODE: "eligibility" });
+    runService("prophet-rs-benchmark", { BENCHMARK_STAGE: "timing" });
+    runService("python-prophet-benchmark", { BENCHMARK_STAGE: "timing" });
+    runService("benchmark-report", { BENCHMARK_REPORT_MODE: "final" });
+  } finally {
+    await rm(caseDirectory, { recursive: true, force: true });
+  }
 
   process.stdout.write(`Benchmark report: ${resolve(runDirectory, "report.md")}\n`);
 };

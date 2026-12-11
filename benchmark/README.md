@@ -48,6 +48,8 @@ Apple Silicon uses `linux/arm64`; x64 uses `linux/amd64`. An explicit
 ([Oracle platform](#oracle-platform)).
 
 Each run freezes **only selected cases**, including configuration, gates and input hashes.
+Before starting workers, the harness writes a temporary JSON file for each case. Both adapters
+read the same file for each fresh process, including cold and restored measurements.
 Both adapters pass independent correctness checks and the cross-language eligibility gate
 before timing. Failed cases stay visible with no accepted timing. Incomplete infrastructure
 attempts stay local and cannot be retained as complete evidence.
@@ -273,7 +275,11 @@ trend and components.
 | `prophet-rs-failed`    | Python fitted; prophet-rs failed with a fitting/prediction error or a defect | yes            |
 | `prophet-rs-rejected`  | Python fitted; prophet-rs rejected the input as invalid                      | no, listed     |
 | `python-failed`    | prophet-rs fitted; Python failed                                             | no, listed     |
+| `worker-failed`    | A worker failed to report an outcome or a case exceeded its deadline          | yes            |
 | `both-failed`      | Neither fitted                                                           | no             |
+
+If a worker exits without identifying the model stage, the report records its stage as
+`unknown`. Worker failures and deadlines take precedence over model failures.
 
 Fit objectives are not compared. On near-noiseless data they are dominated by `log σ` and move by
 hundreds while forecasts agree to 10⁻¹², and the two libraries' objective constants differ for

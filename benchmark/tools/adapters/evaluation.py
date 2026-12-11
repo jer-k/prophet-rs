@@ -17,8 +17,8 @@ from custom_metrics import CUSTOM_METRIC_NAMES, per_row_metric
 
 POINT_METRICS = ["mae", "rmse", "smape", "mape"]
 
-# Built-in metrics that never drop out of performance_metrics' result, then every custom metric.
-PARITY_METRICS = ["mae", "rmse", "smape", "mdape", *CUSTOM_METRIC_NAMES]
+# Shared point metrics, then every custom metric.
+PARITY_METRICS = [*POINT_METRICS, "mdape", *CUSTOM_METRIC_NAMES]
 
 PARITY_PHASES = ("evaluation-metrics-monthly", "evaluation-metrics-custom", "evaluation-search-custom")
 
@@ -225,12 +225,14 @@ def metric_parity(result, case):
             frame["horizon"] = frame["ds"] - frame["cutoff"]
         frame.sort_values("horizon", inplace=True)
         scores = performance_metrics(result, metrics=list(PARITY_METRICS), rolling_window=metric_window(case), monthly=monthly)
-        if list(scores.columns) != ["horizon", *PARITY_METRICS]:
+        # Prophet omits MAPE when any absolute actual is below 1e-8.
+        metrics = [name for name in PARITY_METRICS if name != "mape" or name in scores]
+        if list(scores.columns) != ["horizon", *metrics]:
             raise ValueError("Python dropped a parity metric")
         points = [{"horizon": int(row.horizon) if monthly else int(row.horizon / pd.Timedelta(milliseconds=1)),
-                   "scores": [float(getattr(row, name)) for name in PARITY_METRICS]}
+                   "scores": [float(getattr(row, name)) for name in metrics]}
                   for row in scores.itertuples()]
-        evidence.append({"horizon": horizon, "metrics": list(PARITY_METRICS),
+        evidence.append({"horizon": horizon, "metrics": metrics,
                          "order": [int(index) for index in frame.index], "points": points})
     return evidence
 
@@ -242,6 +244,9 @@ def operation(case, dataset, phase, configure_model, fit_model, records_frame):
             return search(case, dataset, configure_model, fit_model, records_frame, parallel=parallel)
         intervals = sequential == "evaluation-intervals"
         return cv(case, dataset, configure_model, fit_model, records_frame, intervals, parallel)
+    if phase in ("evaluation-point", "cold-first-evaluation", "evaluation-intervals"):
+        return cv(case, dataset, configure_model, fit_model, records_frame, intervals=phase == "evaluation-intervals")
+
     history, _ = partition(dataset, case, records_frame)
     if phase == "evaluation-input-conversion":
         return history
@@ -250,10 +255,6 @@ def operation(case, dataset, phase, configure_model, fit_model, records_frame):
         return [{"cutoff": cutoff.isoformat(), "training": int((history["ds"] <= cutoff).sum()),
                  "assessment": int(((history["ds"] > cutoff) & (history["ds"] <= cutoff + horizon)).sum())}
                 for cutoff in cutoffs]
-    if phase in ("evaluation-point", "cold-first-evaluation"):
-        return cv(case, dataset, configure_model, fit_model, records_frame)
-    if phase == "evaluation-intervals":
-        return cv(case, dataset, configure_model, fit_model, records_frame, intervals=True)
     if phase in METRIC_PHASES:
         return metrics(cv(case, dataset, configure_model, fit_model, records_frame), case, phase, history)
     if phase == "evaluation-baseline":

@@ -133,9 +133,9 @@ fn child(
   })
 }
 
-fn fresh(case: &Case, case_json: &str, mode: &str, payload: Option<&[u8]>) -> Result<Value> {
+fn fresh(case: &Case, case_path: &str, mode: &str, payload: Option<&[u8]>) -> Result<Value> {
   let output =
-    child(case.timeout_seconds, &[mode, case_json], payload).map_err(|error| match error {
+    child(case.timeout_seconds, &[mode, case_path], payload).map_err(|error| match error {
       WorkerError::Timeout => format!("{mode} worker exceeded {} seconds", case.timeout_seconds),
       WorkerError::Failed(error) => format!("{mode} worker failed: {error}"),
     })?;
@@ -163,7 +163,7 @@ fn samples<T>(case: &Case, mut operation: impl FnMut() -> Result<T>) -> Result<V
 
 fn measurement(
   case: &Case,
-  case_json: &str,
+  case_path: &str,
   dataset: &Dataset,
   run: usize,
   phase: &str,
@@ -190,7 +190,7 @@ fn measurement(
         })?
       }
       "cold-first-evaluation" => {
-        samples(case, || fresh(case, case_json, "--cold-evaluation", None))?
+        samples(case, || fresh(case, case_path, "--cold-evaluation", None))?
       }
       _ => return Err(format!("unsupported evaluation phase {phase}").into()),
     }
@@ -210,13 +210,13 @@ fn measurement(
       "warm-predict" => measure(case, || Ok(model.predict(&input.future.rows())?))?,
       "warm-fit-predict" => measure(case, || fit_predict(&input))?,
       "warm-fit-predict-with-conversion" => measure(case, || fit_predict(&Input::new(dataset)?))?,
-      "cold-first-forecast" => samples(case, || fresh(case, case_json, "--cold", None))?,
+      "cold-first-forecast" => samples(case, || fresh(case, case_path, "--cold", None))?,
       "model-json-encode" => measure(case, || Ok(serde_json::to_vec(&model)?))?,
       "model-json-decode" => measure(case, || {
         Ok(serde_json::from_slice::<FittedProphet>(&encoded)?)
       })?,
       "fresh-process-restored-predict" => samples(case, || {
-        fresh(case, case_json, "--restored", Some(&encoded))
+        fresh(case, case_path, "--restored", Some(&encoded))
       })?,
       "warm-uncertainty" => {
         let controls = case
@@ -229,10 +229,10 @@ fn measurement(
         })?
       }
       "cold-first-uncertainty" => {
-        samples(case, || fresh(case, case_json, "--cold-uncertainty", None))?
+        samples(case, || fresh(case, case_path, "--cold-uncertainty", None))?
       }
       "fresh-process-restored-uncertainty" => samples(case, || {
-        fresh(case, case_json, "--restored-uncertainty", Some(&encoded))
+        fresh(case, case_path, "--restored-uncertainty", Some(&encoded))
       })?,
       "warm-anomalies" => measure(case, || {
         projection::anomalies(&input.fit(&case.workload)?, case, &input)
@@ -267,7 +267,7 @@ fn proc_status(path: &str, field: &str) -> Option<String> {
 
 fn worker(
   case: &Case,
-  case_json: &str,
+  case_path: &str,
   dataset: &Dataset,
   run: usize,
   stage: &str,
@@ -277,14 +277,14 @@ fn worker(
     output["correctness"] = if case.workload.kind == Kind::Evaluation {
       evaluation::correctness(case, dataset, run)?
     } else {
-      projection::correctness(case, case_json, dataset, run)?
+      projection::correctness(case, case_path, dataset, run)?
     };
   }
   if stage != "correctness" {
     let measurements = case
       .phases
       .iter()
-      .map(|phase| measurement(case, case_json, dataset, run, phase))
+      .map(|phase| measurement(case, case_path, dataset, run, phase))
       .collect::<Result<Vec<_>>>()?;
     output["measurements"] = json!(measurements);
   }
@@ -368,7 +368,8 @@ fn coordinate() -> Result<()> {
   let requested = env::var("BENCHMARK_CASE_IDS").unwrap_or_default();
   let mut measurements = Vec::new();
 
-  for declaration in input::cases()? {
+  let case_directory = env_path("BENCHMARK_CASE_DIRECTORY", "/results/case-inputs");
+  for (index, declaration) in input::cases()?.into_iter().enumerate() {
     let case: Case = serde_json::from_str(declaration.get())?;
     if !requested.trim().is_empty() && !requested.split(',').any(|id| id.trim() == case.id) {
       continue;
@@ -383,10 +384,12 @@ fn coordinate() -> Result<()> {
       continue;
     }
 
+    let case_path = case_directory.join(format!("{index}.json"));
+    let case_path = case_path.to_str().ok_or("case path is not UTF-8")?;
     for run in 0..case.independent_runs {
       let output = child(
         case.timeout_seconds,
-        &["--worker", declaration.get(), &run.to_string(), &stage],
+        &["--worker", case_path, &run.to_string(), &stage],
         None,
       );
       match output {
@@ -525,7 +528,7 @@ fn differential() -> Result<()> {
           WorkerError::Failed(message) => ("WorkerFailure", message),
         };
         json!({
-          "caseId": id, "status": "failed", "stage": "fit", "error": kind,
+          "caseId": id, "status": "failed", "stage": "unknown", "error": kind,
           "message": message.chars().take(500).collect::<String>(),
           "seconds": start.elapsed().as_secs_f64(),
         })
@@ -609,13 +612,13 @@ fn execute() -> Result<()> {
     _ => {}
   }
 
-  let case_json = args.get(1).ok_or("missing worker case declaration")?;
-  let case = serde_json::from_str(case_json)?;
+  let case_path = args.get(1).ok_or("missing worker case path")?;
+  let case = serde_json::from_reader(BufReader::new(File::open(case_path)?))?;
   let dataset = input::dataset(&case)?;
   let result = match mode {
     "--worker" => worker(
       &case,
-      case_json,
+      case_path,
       &dataset,
       args.get(2).ok_or("missing run index")?.parse()?,
       args.get(3).ok_or("missing stage")?,

@@ -121,7 +121,7 @@ def timed_line(differential_case: dict[str, Any], fields: dict[str, Any]) -> tup
     try:
         outcome = run_case(differential_case)
     except CaseTimeout as error:
-        outcome = failure("fit", error)
+        outcome = failure("unknown", error)
     finally:
         signal.alarm(0)
     seconds = time.perf_counter() - started

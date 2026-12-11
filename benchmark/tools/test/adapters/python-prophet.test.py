@@ -2,9 +2,12 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
@@ -411,7 +414,7 @@ class PythonCountryReferenceTest(unittest.TestCase):
         result = pd.DataFrame({
             "ds": [ds for _, ds in rows],
             "cutoff": [cutoff for cutoff, _ in rows],
-            "y": [10 + (index * 7) % 13 for index in range(len(rows))],
+            "y": [10.0 + (index * 7) % 13 for index in range(len(rows))],
             "yhat": [9.5 + (index * 5) % 11 for index in range(len(rows))],
         })
         case = {"workload": {"metricAggregation": "rolling"}}
@@ -419,6 +422,7 @@ class PythonCountryReferenceTest(unittest.TestCase):
         evidence = evaluation.metric_parity(result, case)
 
         self.assertEqual([entry["horizon"] for entry in evidence], ["duration", "calendar-month"])
+        self.assertTrue(all("mape" in entry["metrics"] for entry in evidence))
 
         for entry in evidence:
             monthly = entry["horizon"] == "calendar-month"
@@ -438,6 +442,56 @@ class PythonCountryReferenceTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "indexed by position"):
             evaluation.metric_parity(result.iloc[::-1], case)
+
+        result.loc[0, "y"] = -1e-9
+        self.assertTrue(all("mape" not in entry["metrics"] for entry in evaluation.metric_parity(result, case)))
+
+    def test_evaluation_converts_history_and_plan_once(self):
+        evaluation = adapter["evaluation_work"]
+        source = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
+        dataset = adapter["load_dataset"](source)
+        cutoff = dataset["observations"][10]["timestamp"]
+
+        for phase in ("evaluation-point", "evaluation-intervals", "cold-first-evaluation"):
+            with self.subTest(phase=phase):
+                converted = []
+                plans = []
+
+                class Workload(dict):
+                    def __getitem__(self, name):
+                        if name == "plan":
+                            plans.append(name)
+                        return super().__getitem__(name)
+
+                def records_frame(rows, include_value):
+                    if rows:
+                        converted.append(len(rows))
+                    return adapter["records_frame"](rows, include_value)
+
+                case = {**source, "workload": Workload(
+                    source["workload"], plan={"cutoffs": [cutoff], "horizonMs": 3 * 86_400_000},
+                    interval={"samples": 4, "intervalWidth": 0.8, "seed": 17},
+                )}
+                result = evaluation.operation(case, dataset, phase, adapter["configure_model"],
+                                              adapter["fit_model"], records_frame)
+
+                self.assertGreater(len(result), 0)
+                self.assertEqual(converted, [len(dataset["observations"])])
+                self.assertEqual(plans, ["plan"])
+
+    def test_cold_worker_reads_the_supplied_case_without_a_catalog(self):
+        source = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
+        with TemporaryDirectory() as directory:
+            case_path = Path(directory) / "case.json"
+            case_path.write_text(json.dumps(source), encoding="utf-8")
+            child = subprocess.run(
+                [sys.executable, str(adapter["ADAPTER_PATH"]), "--cold", str(case_path)],
+                env={**os.environ, "BENCHMARK_CASES_PATH": str(Path(directory) / "missing.json")},
+                text=True, capture_output=True, timeout=30, check=False,
+            )
+
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn(adapter["PROTOCOL_PREFIX"], child.stdout)
 
 
 if __name__ == "__main__":
