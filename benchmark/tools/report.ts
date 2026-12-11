@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { maximumSampleCells } from "effect-prophet";
 
 import type { BenchmarkCase, BenchmarkPhase } from "./case.ts";
-import { caseTimingEvidence, timingComparison } from "./result.ts";
+import { caseProjectionEvidence, caseTimingEvidence, timingComparison } from "./result.ts";
 import type {
   BenchmarkImplementation,
   BenchmarkMeasurement,
@@ -129,13 +129,6 @@ export interface FitInvestigation {
 
 type FitQualityPolicy = "equality-gate" | "diagnostic-only" | "output-first";
 
-/** Whether any regressor is forecast by its own model, which Python cannot persist. */
-const forecastsRegressors = (benchmarkCase: BenchmarkCase): boolean =>
-  benchmarkCase.workload.kind !== "fixed-linear-prediction" &&
-  benchmarkCase.workload.configuration.regressors.some(
-    (regressor) => regressor.predictor !== undefined,
-  );
-
 const fitQualityPolicy = (
   quality: NonNullable<BenchmarkCase["optimizerQuality"]>,
 ): FitQualityPolicy => {
@@ -217,6 +210,7 @@ const quantile = (sorted: ReadonlyArray<number>, probability: number): number =>
   return sorted[index] ?? sorted.at(-1) ?? 0;
 };
 
+/** Summarize the accepted raw samples for each implementation and phase. */
 export const summarizeMeasurements = (
   measurements: ReadonlyArray<BenchmarkMeasurement>,
 ): ReadonlyArray<TimingSummary> => {
@@ -444,7 +438,6 @@ const compareProjection = (
     return undefined;
 
   if (
-    rustProjection.forecasts.length !== pythonProjection.forecasts.length ||
     JSON.stringify(stableMetadata(rustProjection)) !==
       JSON.stringify(stableMetadata(pythonProjection))
   ) {
@@ -862,6 +855,8 @@ const correctnessForCase = (
   benchmarkCase: BenchmarkCase,
   rustResult: ImplementationResult,
   pythonResult: ImplementationResult,
+  rustEvidence: ReturnType<typeof caseProjectionEvidence>,
+  pythonEvidence: ReturnType<typeof caseProjectionEvidence>,
   evidenceIds: ReadonlySet<string>,
 ): CaseCorrectnessSummary => {
   const failures = [...rustResult.failures, ...pythonResult.failures].filter(
@@ -881,22 +876,18 @@ const correctnessForCase = (
     };
   }
 
-  const rustProjections = projectionsForCase(rustResult.correctness, benchmarkCase.id);
-  const pythonProjections = projectionsForCase(pythonResult.correctness, benchmarkCase.id);
+  const protocolFailure = (note: string): CaseCorrectnessSummary => ({
+    caseId: benchmarkCase.id,
+    status: "failed",
+    comparison,
+    note,
+  });
 
-  if (
-    rustProjections.length !== benchmarkCase.independentRuns ||
-    pythonProjections.length !== benchmarkCase.independentRuns ||
-    rustProjections.some((projection, run) => projection.run !== run) ||
-    pythonProjections.some((projection, run) => projection.run !== run)
-  ) {
-    return {
-      caseId: benchmarkCase.id,
-      status: "failed",
-      comparison,
-      note: "Local correctness evidence is missing or duplicated for one or more independent runs.",
-    };
-  }
+  if ("error" in rustEvidence) return protocolFailure(rustEvidence.error);
+  if ("error" in pythonEvidence) return protocolFailure(pythonEvidence.error);
+
+  const rustProjections = rustEvidence.projections;
+  const pythonProjections = pythonEvidence.projections;
 
   if (benchmarkCase.workload.kind === "evaluation") {
     if (!evidenceIds.has(benchmarkCase.workload.comparison.evidenceId)) {
@@ -921,9 +912,7 @@ const correctnessForCase = (
         python === undefined ||
         JSON.stringify(rust.cutoffs) !== JSON.stringify(python.cutoffs) ||
         rust.trainingRows !== python.trainingRows ||
-        rust.assessmentRows !== python.assessmentRows ||
-        rust.rows.length !== rust.assessmentRows ||
-        python.rows.length !== python.assessmentRows
+        rust.assessmentRows !== python.assessmentRows
       ) {
         return {
           caseId: benchmarkCase.id,
@@ -1021,25 +1010,26 @@ const correctnessForCase = (
     };
   }
 
-  // Prophet's model_to_json drops regressor models, so Python has no round trip to report for them.
-  const persistenceProjections = forecastsRegressors(benchmarkCase)
-    ? rustProjections
-    : [...rustProjections, ...pythonProjections];
+  for (const projection of [...rustProjections, ...pythonProjections]) {
+    if (projection.restoration === undefined) continue;
 
-  const persistenceFailed = persistenceProjections.some((projection) => {
-    const error = projection.persistenceMaximumAbsoluteError;
-    const tolerance = benchmarkCase.correctnessTolerances.persistence;
+    const tolerance = benchmarkCase.correctnessTolerances.persistence.absolute;
+    for (const replay of [projection.restoration.inProcess, projection.restoration.freshProcess]) {
+      const differences = emptyDifferences();
+      const aligned = projection.forecasts.every((forecast, index) => {
+        const restored = replay.forecasts[index];
+        return restored !== undefined && compareForecast(forecast, restored, differences);
+      });
 
-    return error === undefined || error > tolerance.absolute;
-  });
-
-  if (persistenceFailed) {
-    return {
-      caseId: benchmarkCase.id,
-      status: "failed",
-      comparison,
-      note: "At least one public persistence round trip exceeded its tolerance.",
-    };
+      if (!aligned || Object.values(differences).some((difference) => difference > tolerance)) {
+        return {
+          caseId: benchmarkCase.id,
+          status: "failed",
+          comparison,
+          note: "At least one public persistence round trip changed the forecast layout or exceeded its tolerance.",
+        };
+      }
+    }
   }
 
   if (
@@ -1429,8 +1419,13 @@ export const buildBenchmarkReport = (
   mode: "eligibility" | "final" = "final",
 ): BenchmarkReport => {
   const acceptedMeasurements: Array<BenchmarkMeasurement> = [];
-  const correctness = cases.map((benchmarkCase): CaseCorrectnessSummary => {
-    const summary = correctnessForCase(benchmarkCase, rustResult, pythonResult, evidenceIds);
+  const validated = cases.map((benchmarkCase) => ({
+    benchmarkCase,
+    rust: caseProjectionEvidence(benchmarkCase, rustResult),
+    python: caseProjectionEvidence(benchmarkCase, pythonResult),
+  }));
+  const correctness = validated.map(({ benchmarkCase, rust, python }): CaseCorrectnessSummary => {
+    const summary = correctnessForCase(benchmarkCase, rustResult, pythonResult, rust, python, evidenceIds);
 
     if (mode === "eligibility" || summary.status === "failed") return summary;
 
@@ -1451,15 +1446,12 @@ export const buildBenchmarkReport = (
       "Descriptive public API timing and correctness evidence; this report presents absolute measurements without ranking implementations.",
     correctness,
     timings: summarizeMeasurements(acceptedMeasurements),
-    stationarity: cases.flatMap((benchmarkCase) => {
+    stationarity: validated.flatMap(({ benchmarkCase, rust: left, python: right }) => {
       const quality = benchmarkCase.optimizerQuality;
+      if (quality === undefined || "error" in left || "error" in right) return [];
 
-      if (quality === undefined) return [];
-
-      return projectionsForCase(rustResult.correctness, benchmarkCase.id).flatMap((rust) => {
-        const python = pythonResult.correctness.find(
-          (projection) => projection.caseId === benchmarkCase.id && projection.run === rust.run,
-        );
+      return left.projections.flatMap((rust) => {
+        const python = right.projections[rust.run];
 
         const rustResidual = rust.fitQuality?.find(
           (entry) => entry.name === "stationarity-residual",

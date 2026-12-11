@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,6 +41,10 @@ DEFAULT_DATA_ROOT = BENCHMARK_ROOT / "inputs"
 DEFAULT_OUTPUT_PATH = BENCHMARK_ROOT / "results" / "runs" / "python-prophet.json"
 MEASUREMENT_SINK: Any = None
 
+OPTIMIZER_OUTPUTS: ContextVar[list[tuple[CmdStanMLE, int, int]] | None] = ContextVar(
+    "optimizer_outputs", default=None
+)
+
 
 class WorkerFailure(Exception):
     """A worker or its optimizer failed at the process or output boundary."""
@@ -50,6 +55,7 @@ def guard_cmdstan() -> None:
 
     run = CmdStanModel._run_cmdstan
     read_mle = CmdStanMLE.__init__
+    optimize = CmdStanModel.optimize
 
     def run_cmdstan(self: CmdStanModel, runset: Any, idx: int, *args: Any, **kwargs: Any) -> None:
         try:
@@ -64,17 +70,40 @@ def guard_cmdstan() -> None:
     def read_optimizer_output(self: CmdStanMLE, runset: Any) -> None:
         try:
             read_mle(self, runset)
-            parameters = {column.split("[", 1)[0] for column in self.column_names}
-            required = {"lp__", "k", "m", "delta", "beta", "sigma_obs"}
-            values = self.optimized_params_np
-            if (not required <= parameters or values.shape != (len(self.column_names),)
-                    or not np.isfinite(values).all()):
-                raise ValueError("Missing or invalid optimizer parameters")
-        except (OSError, ValueError, IndexError) as error:
+        except (OSError, ValueError, IndexError, MemoryError) as error:
             raise WorkerFailure("CmdStan returned missing or malformed optimizer CSV") from error
+
+    def guarded_optimize(self: CmdStanModel, data: Any = None, *args: Any, **kwargs: Any) -> CmdStanMLE:
+        fitted = optimize(self, data, *args, **kwargs)
+        # Prophet supplies the same Stan design data for every optimizing model, including
+        # CV folds, refits and regressors. K and S include Stan's placeholder columns.
+        output = (fitted, data["K"], data["S"])
+        pending = OPTIMIZER_OUTPUTS.get()
+        if pending is None:
+            validate_optimizer_output(*output)
+        else:
+            pending.append(output)
+        return fitted
 
     CmdStanModel._run_cmdstan = run_cmdstan
     CmdStanMLE.__init__ = read_optimizer_output
+    CmdStanModel.optimize = guarded_optimize
+
+
+def validate_optimizer_output(fitted: CmdStanMLE, beta_count: int, delta_count: int) -> None:
+    """Check finite optimizer parameters against the design sent to Stan."""
+
+    columns = fitted.column_names
+    values = fitted.optimized_params_np
+    required = {"lp__", "k", "m", "sigma_obs"}
+    if (not required.issubset(columns) or values.shape != (len(columns),)
+            or not np.isfinite(values).all()
+            or values[columns.index("sigma_obs")] <= 0):
+        raise WorkerFailure("CmdStan returned missing or invalid optimizer parameters")
+    for name, count in (("beta", beta_count), ("delta", delta_count)):
+        indexed = [column for column in columns if column.startswith(f"{name}[")]
+        if indexed != [f"{name}[{index}]" for index in range(1, count + 1)]:
+            raise WorkerFailure(f"CmdStan returned incorrect {name} dimensions")
 
 
 # Prophet also constructs its own models for CV folds and regressor prediction.
@@ -467,6 +496,15 @@ def forecast_projection(
     return predicted, projected
 
 
+def forecast_evidence(model: Prophet, forecasts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Project the reported forecasts and the fitted noise in target units."""
+
+    sigma = model.params.get("sigma_obs")
+    if sigma is None or model.y_scale is None:
+        raise WorkerFailure("Prophet fit omitted its noise scale")
+    return {"forecasts": forecasts, "noiseScale": float(np.asarray(sigma).mean() * model.y_scale)}
+
+
 def component_sum(forecast: dict[str, Any], mode: str) -> float:
     """Sum every projected named component of a selected mode."""
 
@@ -495,11 +533,9 @@ def assert_forecasts(
     projections: list[dict[str, Any]],
     model: Prophet | None = None,
 ) -> None:
-    """Check row identity, decomposition, masks, and dynamic event activation."""
+    """Check decomposition, masks, and dynamic event activation."""
 
     rows = dataset["predictionRows"]
-    if len(projections) != len(rows):
-        raise ValueError("Prophet prediction omitted requested rows")
     workload = benchmark_case["workload"]
     configuration = workload.get("configuration", {})
     seasonalities = {
@@ -513,14 +549,7 @@ def assert_forecasts(
         frame = constructed_holiday_frame(model, dates)
         events = [{"name": row.holiday, "date": row.ds, "lowerWindowDays": row.lower_window, "upperWindowDays": row.upper_window}
                   for row in frame.itertuples() if pd.notna(row.ds)]
-    for index, forecast in enumerate(projections):
-        row = rows[index]
-        expected_timestamp = int(pd.Timestamp(row["timestamp"]).value // 1_000_000)
-        if forecast["timestamp"] != expected_timestamp:
-            raise ValueError("Prophet prediction changed row order")
-        values = (forecast["value"], forecast["trend"], forecast["additive"], forecast["multiplicative"])
-        if not all(math.isfinite(value) for value in values):
-            raise ValueError("Prophet prediction returned a non-finite value")
+    for forecast, row in zip(projections, rows):
         if abs(forecast["value"] - forecast["trend"] * (1 + forecast["multiplicative"]) - forecast["additive"]) > 1e-8:
             raise ValueError("Prophet prediction failed total reconstruction")
         if (abs(forecast["additive"] - component_sum(forecast, "additive")) > 1e-8 or
@@ -791,61 +820,15 @@ def assert_metadata(
         raise ValueError("Prophet resolved the wrong automatic changepoint count")
 
 
-def maximum_projection_difference(
-    left: list[dict[str, Any]], right: list[dict[str, Any]]
-) -> float:
-    """Return the largest prediction difference across totals and all components."""
-
-    if len(left) != len(right):
-        raise ValueError("Persistence round trip omitted forecasts")
-    maximum = 0.0
-    for left_forecast, right_forecast in zip(left, right, strict=True):
-        if left_forecast["timestamp"] != right_forecast["timestamp"]:
-            raise ValueError("Persistence round trip changed forecast rows")
-        left_values = [
-            left_forecast["value"],
-            left_forecast["trend"],
-            left_forecast["additive"],
-            left_forecast["multiplicative"],
-            *[value for item in (*left_forecast["seasonalities"], *left_forecast["events"], *left_forecast["regressors"]) for value in ([item["value"]] if item["mode"] == "additive" else [item["factor"], item["contribution"]])],
-        ]
-        right_values = [
-            right_forecast["value"],
-            right_forecast["trend"],
-            right_forecast["additive"],
-            right_forecast["multiplicative"],
-            *[value for item in (*right_forecast["seasonalities"], *right_forecast["events"], *right_forecast["regressors"]) for value in ([item["value"]] if item["mode"] == "additive" else [item["factor"], item["contribution"]])],
-        ]
-        if len(left_values) != len(right_values):
-            raise ValueError("Persistence round trip changed component layout")
-        maximum = max(
-            maximum,
-            *(abs(a - b) for a, b in zip(left_values, right_values, strict=True)),
-        )
-    return maximum
-
-
 def persists_model(benchmark_case: dict[str, Any]) -> bool:
     """Whether Prophet's JSON round trip keeps the model, which it can't with regressor models.
 
     model_to_json drops each regressor model, so a restored model asks for the regressor's future
-    values instead of forecasting them. Effect still checks its own round trip for these cases.
+    values instead of forecasting them. The Rust adapter still reports its own round trip.
     """
 
     regressors = benchmark_case["workload"].get("configuration", {}).get("regressors", [])
     return not any(regressor.get("predictor") for regressor in regressors)
-
-
-def persistence_maximum_error(
-    model: Prophet,
-    prediction_frame: pd.DataFrame,
-    original: list[dict[str, Any]],
-) -> float:
-    """Check public JSON persistence over the complete prediction projection."""
-
-    restored = model_from_json(model_to_json(model))
-    _, restored_projection = forecast_projection(restored, prediction_frame)
-    return maximum_projection_difference(original, restored_projection)
 
 
 def run_uncertainty(model: Prophet, frame: pd.DataFrame, benchmark_case: dict[str, Any], output: str | None = None) -> Any:
@@ -982,20 +965,23 @@ def correctness_projection(
     assert_forecasts(benchmark_case, dataset, projections, model)
     assert_fixed_equation(benchmark_case, projections)
     assert_metadata(benchmark_case, metadata, len(training))
+    serialized = model_to_json(model)
+    restoration = None
     if persists_model(benchmark_case):
+        restored = model_from_json(serialized)
+        _, restored_forecasts = forecast_projection(restored, prediction_frame)
         verified = subprocess.run(
             [sys.executable, str(ADAPTER_PATH), "--verify-restored", str(case_path)],
-            input=json.dumps({
-                "model": model_to_json(model),
-                "forecasts": projections,
-                "tolerance": benchmark_case["correctnessTolerances"]["persistence"]["absolute"],
-            }),
+            input=serialized,
             text=True,
             capture_output=True,
             timeout=benchmark_case["timeoutSeconds"],
             check=False,
         )
-        require_worker_acknowledgement(verified, "Fresh-process restoration")
+        fresh = read_worker_result(verified, "Fresh-process restoration")
+        if fresh.keys() != {"forecasts", "noiseScale"}:
+            raise WorkerFailure("Fresh-process restoration omitted forecast evidence")
+        restoration = {"inProcess": forecast_evidence(restored, restored_forecasts), "freshProcess": fresh}
 
     uncertainty = benchmark_case["workload"].get("uncertainty")
     uncertainty_evidence = (assert_uncertainty(model, prediction_frame, benchmark_case, case_path)
@@ -1009,13 +995,11 @@ def correctness_projection(
         "run": run,
         "status": "locally-passed",
         **metadata,
-        "forecasts": projections,
-        "serializedModelBytes": len(model_to_json(model).encode("utf-8")),
+        **forecast_evidence(model, projections),
+        "serializedModelBytes": len(serialized.encode("utf-8")),
         **({"countryHolidays": country_projection(model, prediction_frame, benchmark_case, projections)}
            if model.country_holidays is not None else {}),
-        **({"persistenceMaximumAbsoluteError": persistence_maximum_error(
-            model, prediction_frame, projections
-        )} if persists_model(benchmark_case) else {}),
+        **({"restoration": restoration} if restoration is not None else {}),
         **({"uncertainty": uncertainty_evidence} if uncertainty_evidence is not None else {}),
         **({"anomalies": anomaly_evidence} if anomaly_evidence is not None else {}),
         **({"warmStart": warm_start_evidence(benchmark_case, init)} if init is not None else {}),
@@ -1024,9 +1008,6 @@ def correctness_projection(
     if benchmark_case["workload"].get("mcmc") is not None:
         result.update(posterior_evidence(model))
     elif benchmark_case["workload"]["kind"] in ("linear-map", "map"):
-        if sigma is None or model.y_scale is None:
-            raise ValueError("Prophet MAP fit omitted its noise scale")
-        result["noiseScale"] = float(np.asarray(sigma).reshape(-1)[0] * model.y_scale)
         stan_fit = model.stan_fit
         optimized = None if stan_fit is None else stan_fit.optimized_params_dict
         objective = None if optimized is None else optimized.get("lp__")
@@ -1069,7 +1050,6 @@ def posterior_evidence(model: Prophet) -> dict[str, Any]:
     if not math.isfinite(max_rhat):
         raise ValueError("CmdStan reported an undefined R-hat")
     return {
-        "noiseScale": float(sigma.mean() * model.y_scale),
         "fitQuality": [
             {"name": "posterior-draws", "value": len(sigma)},
             {"name": "divergences", "value": int(np.sum(fit.divergences))},
@@ -1085,15 +1065,22 @@ def measure(
     """Warm and measure one operation with a monotonic nanosecond clock."""
 
     global MEASUREMENT_SINK
-    for _ in range(benchmark_case["warmupIterations"]):
-        MEASUREMENT_SINK = operation()
+    warmups = benchmark_case["warmupIterations"]
     samples: list[int] = []
-    for _ in range(benchmark_case["measuredIterations"]):
-        started = time.perf_counter_ns()
-        value = operation()
-        ended = time.perf_counter_ns()
+    for iteration in range(warmups + benchmark_case["measuredIterations"]):
+        pending: list[tuple[CmdStanMLE, int, int]] = []
+        token = OPTIMIZER_OUTPUTS.set(pending)
+        try:
+            started = time.perf_counter_ns()
+            value = operation()
+            ended = time.perf_counter_ns()
+        finally:
+            OPTIMIZER_OUTPUTS.reset(token)
+            for output in pending:
+                validate_optimizer_output(*output)
         MEASUREMENT_SINK = value
-        samples.append(ended - started)
+        if iteration >= warmups:
+            samples.append(ended - started)
     return samples
 
 
@@ -1248,15 +1235,13 @@ def run_restored_worker(case_path: Path, verify: bool = False, uncertainty: bool
     benchmark_case = read_json(case_path)
     dataset = load_dataset(benchmark_case)
     serialized = sys.stdin.read()
-    verification = json.loads(serialized) if (verify or verify_uncertainty) else None
+    verification = json.loads(serialized) if verify_uncertainty else None
     model = model_from_json(verification["model"] if verification is not None else serialized)
     _, prediction_frame = prepare_input(dataset)
     if verify:
         _, projections = forecast_projection(model, prediction_frame)
-        if len(projections) != len(prediction_frame):
-            raise ValueError("Restored Prophet forecast omitted rows")
-        if maximum_projection_difference(verification["forecasts"], projections) > verification["tolerance"]:
-            raise ValueError("Fresh-process restored forecasts differ from the fitted model")
+        print(f"{PROTOCOL_PREFIX}{json.dumps(forecast_evidence(model, projections), allow_nan=False)}")
+        return
     else:
         result = (run_uncertainty(model, prediction_frame, benchmark_case) if uncertainty
                   else model.predict(prediction_frame))
@@ -1346,15 +1331,18 @@ def parse_worker_output(stdout: str) -> dict[str, Any]:
     return value
 
 
-def require_worker_acknowledgement(worker: subprocess.CompletedProcess[str], operation: str) -> None:
+def read_worker_result(worker: subprocess.CompletedProcess[str], operation: str) -> dict[str, Any]:
     if worker.returncode != 0:
         raise WorkerFailure(f"{operation} failed: {(worker.stderr or worker.stdout).strip()[:4000]}")
     try:
-        if parse_worker_output(worker.stdout) == {"status": "passed"}:
-            return
+        return parse_worker_output(worker.stdout)
     except ValueError as error:
-        raise WorkerFailure(f"{operation} returned an invalid acknowledgement") from error
-    raise WorkerFailure(f"{operation} did not acknowledge success")
+        raise WorkerFailure(f"{operation} returned invalid output") from error
+
+
+def require_worker_acknowledgement(worker: subprocess.CompletedProcess[str], operation: str) -> None:
+    if read_worker_result(worker, operation) != {"status": "passed"}:
+        raise WorkerFailure(f"{operation} did not acknowledge success")
 
 
 def run_case_process(case_path: Path, run: int, stage: str, timeout: int) -> subprocess.CompletedProcess[str]:
@@ -1456,7 +1444,7 @@ def run_coordinator() -> None:
         "failures": failures,
         "correctness": correctness,
     }
-    output_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    output_path.write_text(json.dumps(result, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
 
 
 def main() -> None:

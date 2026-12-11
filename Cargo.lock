@@ -493,6 +493,7 @@ name = "prophet-rs-benchmark"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "libc",
  "prophet-core",
  "prophet-holidays",
  "serde",

@@ -4,9 +4,13 @@ import { resolve } from "node:path";
 import { Effect, Schema } from "effect";
 
 import { BenchmarkArtifactError, readJson } from "./artifacts.ts";
-import { parseBenchmarkCases } from "./case.ts";
+import { BenchmarkPhaseSchema, parseBenchmarkCases } from "./case.ts";
+import { summarizeMeasurements } from "./report.ts";
 import {
+  BenchmarkImplementationSchema,
+  caseProjectionEvidence,
   caseTimingEvidence,
+  type BenchmarkMeasurement,
   parseImplementationResult,
   parseRunManifest,
   parseTimingEligibility,
@@ -38,10 +42,14 @@ const StoredReportSchema = Schema.Struct({
   timings: Schema.Array(
     Schema.Struct({
       caseId: Schema.String,
-      phase: Schema.String,
-      implementation: Schema.String,
+      phase: BenchmarkPhaseSchema,
+      implementation: BenchmarkImplementationSchema,
       sampleCount: Schema.Int,
       medianNanoseconds: Schema.Finite,
+      p90Nanoseconds: Schema.Finite,
+      minimumNanoseconds: Schema.Finite,
+      maximumNanoseconds: Schema.Finite,
+      peakRssBytes: Schema.optionalKey(Schema.Int),
     }),
   ),
 });
@@ -107,18 +115,38 @@ export const loadRunEvidence = Effect.fn("benchmark.results.evidence")(function*
     return yield* new BenchmarkArtifactError({ message: "Invalid timing eligibility evidence" });
   }
 
-  for (const entry of recorded.report.correctness) {
-    if (entry.status === "passed" && !eligible.has(entry.caseId)) {
-      return yield* new BenchmarkArtifactError({ message: `Missing timing eligibility for ${entry.caseId}` });
-    }
-  }
+  const passed = new Set(
+    recorded.report.correctness
+      .filter((entry) => entry.status === "passed")
+      .map((entry) => entry.caseId),
+  );
+  const measurements: Array<BenchmarkMeasurement> = [];
 
   for (const item of selected) {
-    if (eligible.has(item.id)) {
-      const timing = caseTimingEvidence(item, rust, python);
-      if ("error" in timing) {
-        return yield* new BenchmarkArtifactError({ message: timing.error });
+    const timing = eligible.has(item.id) ? caseTimingEvidence(item, rust, python) : undefined;
+    if (timing !== undefined && "error" in timing) {
+      return yield* new BenchmarkArtifactError({ message: timing.error });
+    }
+
+    if (passed.has(item.id)) {
+      if (timing === undefined) {
+        return yield* new BenchmarkArtifactError({ message: `Missing timing eligibility for ${item.id}` });
       }
+
+      for (const implementation of [rust, python]) {
+        if (implementation.failures.some((entry) => entry.caseId === item.id)) {
+          return yield* new BenchmarkArtifactError({
+            message: `Recorded pass has a raw worker failure for ${item.id}: ${implementation.implementation}`,
+          });
+        }
+        const evidence = caseProjectionEvidence(item, implementation);
+        if ("error" in evidence) {
+          return yield* new BenchmarkArtifactError({ message: evidence.error });
+        }
+      }
+
+      measurements.push(...timing.measurements);
+      continue;
     }
 
     for (const implementation of [rust, python]) {
@@ -138,6 +166,31 @@ export const loadRunEvidence = Effect.fn("benchmark.results.evidence")(function*
         }
       }
     }
+  }
+
+  const expected = summarizeMeasurements(measurements);
+  const actual = recorded.report.timings;
+  const timingKey = (row: (typeof expected)[number]) =>
+    JSON.stringify([row.caseId, row.phase, row.implementation]);
+  const timings = new Map(actual.map((row) => [timingKey(row), row]));
+
+  if (
+    timings.size !== actual.length ||
+    timings.size !== expected.length ||
+    expected.some((row) => {
+      const entry = timings.get(timingKey(row));
+      return entry === undefined ||
+        entry.sampleCount !== row.sampleCount ||
+        entry.medianNanoseconds !== row.medianNanoseconds ||
+        entry.p90Nanoseconds !== row.p90Nanoseconds ||
+        entry.minimumNanoseconds !== row.minimumNanoseconds ||
+        entry.maximumNanoseconds !== row.maximumNanoseconds ||
+        entry.peakRssBytes !== row.peakRssBytes;
+    })
+  ) {
+    return yield* new BenchmarkArtifactError({
+      message: "Recorded timing summary differs from the accepted raw samples",
+    });
   }
 
   return { ...recorded, cases: selected, rust, python };

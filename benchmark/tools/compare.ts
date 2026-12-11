@@ -89,6 +89,7 @@ const changeSummary = (
 // long work takes, so it is reported but never hides timings.
 const gateFiles = [
   "benchmark/tools/case.ts",
+  "benchmark/tools/inputs.ts",
   "benchmark/tools/report.ts",
   "benchmark/tools/report-cli.ts",
   "benchmark/evidence/comparisons.json",

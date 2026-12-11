@@ -68,6 +68,78 @@ export const ForecastProjectionSchema = Schema.Struct({
 /** One public forecast projected into the shared correctness surface. */
 export type ForecastProjection = typeof ForecastProjectionSchema.Type;
 
+/** Shared wire format for fitted forecasts and untimed restoration replays. */
+export const ForecastEvidenceSchema = Schema.Struct({
+  forecasts: Schema.Array(ForecastProjectionSchema),
+  noiseScale: Schema.optionalKey(Schema.Finite),
+});
+
+type ForecastEvidence = typeof ForecastEvidenceSchema.Type;
+type ForecastWorkload = Exclude<BenchmarkCase["workload"], { kind: "evaluation" }>;
+type ForecastRequest = {
+  readonly workload: ForecastWorkload;
+  readonly rows: number;
+  readonly timestamps: ReadonlyArray<number> | undefined;
+};
+
+const decodeForecastEvidence = Schema.decodeUnknownResult(ForecastEvidenceSchema);
+
+/** Parse forecast evidence against the input request before comparing any quantities. */
+export const parseRequestedForecast = (
+  request: ForecastRequest,
+  input: unknown,
+): { readonly projection: ForecastEvidence } | { readonly error: string } => {
+  const decoded = decodeForecastEvidence(input);
+  if (decoded._tag === "Failure") {
+    return { error: "Forecast evidence contains missing, malformed or non-finite values." };
+  }
+
+  const { forecasts, noiseScale } = decoded.success;
+  const { workload, rows, timestamps } = request;
+
+  if (
+    rows === 0 ||
+    forecasts.length !== rows ||
+    timestamps?.length !== rows ||
+    forecasts.some((forecast, index) => forecast.timestamp !== timestamps[index])
+  ) {
+    return { error: "Forecast evidence does not contain the requested rows and timestamps in order." };
+  }
+
+  if (workload.kind !== "fixed-linear-prediction") {
+    if (noiseScale === undefined) return { error: "Forecast evidence is missing its noise scale." };
+
+    const configuration = workload.configuration;
+    const seasonalityMode = ("seasonalityMode" in configuration && configuration.seasonalityMode) || "additive";
+    const holidaysMode = ("holidaysMode" in configuration && configuration.holidaysMode) || "additive";
+    const expected = {
+      seasonalities: configuration.seasonalities.map((component) => ({
+        name: component.name,
+        mode: component.mode ?? seasonalityMode,
+      })),
+      events: configuration.events.map((component) => ({ name: component.name, mode: holidaysMode })),
+      regressors: configuration.regressors.map((component) => ({
+        name: component.name,
+        mode: component.mode ?? seasonalityMode,
+      })),
+    };
+
+    for (const forecast of forecasts) {
+      for (const group of ["seasonalities", "events", "regressors"] as const) {
+        const modes = new Map(forecast[group].map((component) => [component.name, component.mode]));
+        if (
+          modes.size !== forecast[group].length ||
+          expected[group].some((component) => modes.get(component.name) !== component.mode)
+        ) {
+          return { error: `Forecast evidence has missing, duplicated or incorrectly configured ${group}.` };
+        }
+      }
+    }
+  }
+
+  return { projection: decoded.success };
+};
+
 const SeasonalityMetadataSchema = Schema.Struct({
   name: NonEmptyString,
   mode: Schema.optionalKey(Schema.Literals(["additive", "multiplicative"])),
@@ -144,12 +216,13 @@ export const CorrectnessProjectionSchema = Schema.Struct({
     }),
   ),
   regressors: Schema.Array(RegressorMetadataSchema),
-  forecasts: Schema.Array(ForecastProjectionSchema),
-  noiseScale: Schema.optionalKey(Schema.Finite),
+  ...ForecastEvidenceSchema.fields,
   fitQuality: Schema.optionalKey(
     Schema.Array(Schema.Struct({ name: NonEmptyString, value: Schema.Finite })),
   ),
-  persistenceMaximumAbsoluteError: Schema.optionalKey(NonNegativeFinite),
+  restoration: Schema.optionalKey(
+    Schema.Struct({ inProcess: ForecastEvidenceSchema, freshProcess: ForecastEvidenceSchema }),
+  ),
   evaluation: Schema.optionalKey(
     Schema.Struct({
       cutoffs: Schema.Array(Schema.Int),
@@ -294,6 +367,65 @@ export const ImplementationResultSchema = Schema.Struct({
 
 /** One implementation's complete raw benchmark output. */
 export type ImplementationResult = typeof ImplementationResultSchema.Type;
+
+/** Collect one validated correctness projection per independent run for an implementation. */
+export const caseProjectionEvidence = (
+  benchmarkCase: BenchmarkCase,
+  result: ImplementationResult,
+): { readonly projections: ReadonlyArray<CorrectnessProjection> } | { readonly error: string } => {
+  const projections = result.correctness
+    .filter((entry) => entry.caseId === benchmarkCase.id)
+    .sort((left, right) => left.run - right.run);
+  const { workload, datasetIdentity } = benchmarkCase;
+  const protocolError = (message: string) => ({
+    error: `Worker protocol failure for ${benchmarkCase.id}: ${result.implementation}. ${message}`,
+  });
+
+  if (
+    projections.length !== benchmarkCase.independentRuns ||
+    projections.some((entry, run) => entry.run !== run)
+  ) {
+    return protocolError("Local correctness evidence is missing or duplicated for one or more independent runs.");
+  }
+
+  for (const entry of projections) {
+    if (workload.kind === "evaluation") {
+      if (
+        entry.evaluation === undefined ||
+        entry.evaluation.rows.length === 0 ||
+        entry.evaluation.rows.length !== entry.evaluation.assessmentRows
+      ) {
+        return protocolError("Evaluation forecast evidence is missing or incomplete.");
+      }
+      continue;
+    }
+
+    const request = {
+      workload,
+      rows: datasetIdentity?.predictionRows ?? 0,
+      timestamps: datasetIdentity?.predictionTimestamps,
+    };
+    const persists =
+      result.implementation === "prophet-rs" ||
+      workload.kind === "fixed-linear-prediction" ||
+      !workload.configuration.regressors.some((regressor) => regressor.predictor !== undefined);
+
+    if (entry.restoration === undefined && persists) {
+      return protocolError("Restoration forecast evidence is missing.");
+    }
+
+    const evidence: ReadonlyArray<ForecastEvidence> = entry.restoration === undefined
+      ? [entry]
+      : [entry, entry.restoration.inProcess, entry.restoration.freshProcess];
+
+    for (const projection of evidence) {
+      const parsed = parseRequestedForecast(request, projection);
+      if ("error" in parsed) return protocolError(parsed.error);
+    }
+  }
+
+  return { projections };
+};
 
 /** The measurement contract shared by final reports and retained evidence. */
 export const timingComparison = (benchmarkCase: BenchmarkCase): BenchmarkMeasurement["comparison"] => {

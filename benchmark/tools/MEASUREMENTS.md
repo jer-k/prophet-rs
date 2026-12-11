@@ -15,13 +15,19 @@ explicit float64, matching Rust f64 values without changing source values; masks
 Events map to Prophet holiday DataFrames, regressor standardization maps to False/auto/True,
 and conditional seasonalities retain their names, modes and masks.
 
-Local checks cover finite outputs, row identity, component reconstruction
-`value = trend * (1 + multiplicative) + additive`, conditional zeros, event activations,
-regressor transforms/coefficients, model kind, changepoints, scaling and noise where applicable.
-Public JSON round trips and fresh-process restoration must retain predictions. The cross-language
-report applies the declared per-quantity gates before admitting samples. Python treats CmdStan
-signals and missing or malformed optimizer CSV as worker failures. A signal aborts the fit before
-Prophet's Newton fallback.
+Local checks cover component reconstruction `value = trend * (1 + multiplicative) + additive`,
+conditional zeros, event activations, regressor transforms/coefficients, model kind, changepoints
+and scaling. Before comparing any original or restored forecast, the TypeScript report validates
+its requested row count and order, named components and modes, noise evidence where applicable,
+and finite values. The report then compares public JSON round trips and fresh-process restoration
+with the original forecast and applies the declared cross-language tolerances before admitting
+samples.
+
+Python treats CmdStan signals and missing or malformed optimizer CSVs as worker failures. A
+signal aborts the fit before Prophet's Newton fallback. Every warm fit warmup and sample checks
+the optimizer output against the fitted design's indexed beta and delta dimensions and
+requires finite parameters and positive `sigma_obs`. The harness runs these checks after the
+warm-operation timer ends.
 
 Linear and logistic cases gate fitted outputs. Normalized noise differences remain subject to
 the declared investigation threshold. The documented Rust API does not expose MAP
@@ -142,12 +148,16 @@ process startup, reading and parsing the case and dataset files, and protocol ou
 independent run has its own process. Both adapters read the same single-case declaration file,
 which the harness writes before starting the workers. Fresh timing requires a complete success
 acknowledgement. Fresh restoration and uncertainty replay require valid protocol evidence.
-The Python coordinator terminates and reaps the case process group on worker exit or timeout.
+Both coordinators check the absolute deadline before accepting a result and terminate and reap
+the case process group on worker exit or timeout. Cold and restoration subprocesses stay in that
+group.
 
 Final reporting and retention require one valid measurement with the declared number of samples
-for each eligible implementation, case, independent run and phase. Raw repetitions retain
-independent-run identities. Reports aggregate medians, p90, extrema and
-counts; small samples do not establish stable tails. Absolute timings are descriptive, with no
+for each passing implementation, case, independent run and phase. A retained pass also requires
+one valid projection per implementation and independent run, zero raw worker failures for the
+case, and timing counts, medians, p90, extrema and peak RSS consistent with the raw samples.
+Retention preserves the recorded correctness decision. Small samples provide limited evidence
+about tail latency. Absolute timings are descriptive, with no
 cross-language rankings or thresholds.
 
 Worker RSS is OS high-water accounting: imports, previous operations and fit/setup contribute.

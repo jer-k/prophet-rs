@@ -81,7 +81,7 @@ fn mode_name(mode: ComponentMode) -> &'static str {
   }
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Serialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 enum Component {
   Additive {
@@ -118,7 +118,7 @@ impl Component {
   }
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Serialize)]
 pub struct Point {
   timestamp: i64,
   value: f64,
@@ -128,32 +128,6 @@ pub struct Point {
   seasonalities: Vec<Component>,
   events: Vec<Component>,
   regressors: Vec<Component>,
-}
-
-impl Point {
-  fn numbers(&self) -> impl Iterator<Item = f64> + '_ {
-    [self.value, self.trend, self.additive, self.multiplicative]
-      .into_iter()
-      .chain(
-        self
-          .seasonalities
-          .iter()
-          .chain(&self.events)
-          .chain(&self.regressors)
-          .flat_map(|item| {
-            match item {
-              Component::Additive { value, .. } => [Some(*value), None],
-              Component::Multiplicative {
-                factor,
-                contribution,
-                ..
-              } => [Some(*factor), Some(*contribution)],
-            }
-            .into_iter()
-            .flatten()
-          }),
-      )
-  }
 }
 
 impl SavedModel {
@@ -217,7 +191,7 @@ impl SavedModel {
           Ok(Component::new(name, values[row], mode, trend))
         };
 
-        let point = Point {
+        Ok(Point {
           timestamp: timestamps[row],
           value: forecast.yhat[row],
           trend,
@@ -237,11 +211,16 @@ impl SavedModel {
             .iter()
             .map(|r| component(&r.name, r.mode))
             .collect::<Result<_>>()?,
-        };
-        ensure(point.numbers().all(f64::is_finite), "non-finite forecast")?;
-        Ok(point)
+        })
       })
       .collect()
+  }
+
+  pub fn forecast_evidence(&self, forecast: &Forecast, timestamps: &[i64]) -> Result<Value> {
+    Ok(json!({
+      "forecasts": self.forecasts(forecast, timestamps)?,
+      "noiseScale": self.noise_scale,
+    }))
   }
 
   fn assert_forecasts(&self, forecasts: &[Point], dataset: &Dataset) -> Result<()> {
@@ -597,25 +576,6 @@ fn flagged(bounds: &[Bounds], input: &Input) -> Vec<Value> {
     .collect()
 }
 
-fn restoration_difference(expected: &[Point], actual: &[Point]) -> Result<f64> {
-  ensure(
-    actual.len() == expected.len(),
-    "restored forecasts omitted rows",
-  )?;
-  Ok(
-    expected
-      .iter()
-      .zip(actual)
-      .flat_map(|(left, right)| {
-        left
-          .numbers()
-          .zip(right.numbers())
-          .map(|(a, b)| (a - b).abs())
-      })
-      .fold(0.0, f64::max),
-  )
-}
-
 pub fn correctness(case: &Case, case_path: &str, dataset: &Dataset, run: usize) -> Result<Value> {
   let input = Input::new(dataset)?;
   let options = case.workload.options(&input.history.timestamps)?;
@@ -640,28 +600,11 @@ pub fn correctness(case: &Case, case_path: &str, dataset: &Dataset, run: usize) 
   }
 
   let restored: FittedProphet = serde_json::from_slice(&serialized)?;
-  let restored_points = saved.forecasts(
+  let restored_evidence = SavedModel::new(&restored)?.forecast_evidence(
     &restored.predict(&input.future.rows())?,
     &input.future.timestamps,
   )?;
-  let error = restoration_difference(&points, &restored_points)?;
-  let tolerance = case
-    .correctness_tolerances
-    .as_ref()
-    .ok_or("missing persistence tolerance")?
-    .persistence
-    .absolute;
-  let fresh_points: Vec<Point> = serde_json::from_value(fresh(
-    case,
-    case_path,
-    "--verify-restored",
-    Some(&serialized),
-  )?)?;
-  let fresh_error = restoration_difference(&points, &fresh_points)?;
-  ensure(
-    fresh_error <= tolerance,
-    "fresh-process restored forecasts exceed the persistence tolerance",
-  )?;
+  let fresh_evidence = fresh(case, case_path, "--verify-restored", Some(&serialized))?;
 
   evidence["caseId"] = json!(case.id);
   evidence["run"] = json!(run);
@@ -670,7 +613,10 @@ pub fn correctness(case: &Case, case_path: &str, dataset: &Dataset, run: usize) 
   evidence["noiseScale"] = json!(saved.noise_scale);
   evidence["fitQuality"] = json!(saved.fit_quality(&model)?);
   evidence["serializedModelBytes"] = json!(serialized.len());
-  evidence["persistenceMaximumAbsoluteError"] = json!(error.max(fresh_error));
+  evidence["restoration"] = json!({
+    "inProcess": restored_evidence,
+    "freshProcess": fresh_evidence,
+  });
 
   if let Some(controls) = &case.workload.uncertainty {
     ensure(

@@ -9,7 +9,7 @@ import { Effect } from "effect";
 import type { BenchmarkDataset } from "./case.ts";
 import { casesInSuites, loadCaseCatalog, selectCases } from "./catalog.ts";
 import { commandOutput, projectRoot, runCommand } from "./commands.ts";
-import { loadInputDataset } from "./inputs.ts";
+import { loadInputDataset, selectPredictionRows } from "./inputs.ts";
 import { loadRunEvidence } from "./stored-results.ts";
 import { resolveRunReference } from "./references.ts";
 import { resolveContainerPlatform } from "./container-platform.ts";
@@ -135,12 +135,8 @@ const main = async (): Promise<void> => {
 
       const selection = benchmarkCase.rowSelection;
 
-      const futureRows =
-        selection === undefined
-          ? dataset.predictionRows
-          : dataset.predictionRows
-              .filter((_, index) => index % selection.stride === 0)
-              .slice(0, selection.future);
+      const { historical, future } = selectPredictionRows(dataset, selection);
+      const predictionRows = [...historical, ...future];
 
       const lastTraining = dataset.observations.reduce<
         BenchmarkDataset["observations"][number] | undefined
@@ -149,11 +145,13 @@ const main = async (): Promise<void> => {
         undefined,
       );
 
-      const lastFuture = futureRows.at(-1);
+      const lastFuture = future.at(-1);
 
       if (
         lastTraining === undefined ||
-        (selection !== undefined && futureRows.length !== selection.future)
+        (selection !== undefined &&
+          (future.length !== selection.future ||
+            historical.length !== selection.historical))
       ) {
         throw new Error(`Case ${benchmarkCase.id} cannot select its declared future rows`);
       }
@@ -164,11 +162,9 @@ const main = async (): Promise<void> => {
           recipe: dataset.recipe,
           sha256,
           trainingRows: dataset.observations.length,
-          predictionRows:
-            selection === undefined
-              ? dataset.predictionRows.length
-              : selection.historical + selection.future,
-          futureRows: futureRows.length,
+          predictionRows: predictionRows.length,
+          predictionTimestamps: predictionRows.map((row) => Date.parse(row.timestamp)),
+          futureRows: future.length,
           horizonDays:
             lastFuture === undefined
               ? 0
@@ -220,6 +216,7 @@ const main = async (): Promise<void> => {
       resolve(benchmarkRoot, "tools/adapters/python-prophet.py"),
       resolve(benchmarkRoot, "tools/catalog.ts"),
       resolve(benchmarkRoot, "tools/case.ts"),
+      resolve(benchmarkRoot, "tools/inputs.ts"),
       resolve(benchmarkRoot, "tools/run.ts"),
       resolve(benchmarkRoot, "tools/report.ts"),
       resolve(benchmarkRoot, "tools/report-cli.ts"),

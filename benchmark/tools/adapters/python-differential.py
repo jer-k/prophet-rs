@@ -50,7 +50,7 @@ def failure(stage: str, error: BaseException) -> dict[str, Any]:
     return {
         "status": "failed",
         "stage": stage,
-        "error": type(error).__name__,
+        "error": "WorkerFailure" if isinstance(error, MemoryError) else type(error).__name__,
         "message": str(error)[:MAXIMUM_MESSAGE_LENGTH],
     }
 
@@ -67,11 +67,9 @@ def run_case(differential_case: dict[str, Any]) -> dict[str, Any]:
         return failure("fit", error)
     try:
         _, forecasts = adapter["forecast_projection"](model, future)
+        return {"status": "fitted", **adapter["forecast_evidence"](model, forecasts)}
     except Exception as error:  # noqa: BLE001
         return failure("predict", error)
-
-    sigma = float(np.asarray(model.params["sigma_obs"]).reshape(-1)[0])
-    return {"status": "fitted", "forecasts": forecasts, "noiseScale": sigma * float(model.y_scale)}
 
 
 def one_ulp(value: float, direction: str) -> float:
@@ -125,8 +123,8 @@ def case_worker(differential_case: dict[str, Any], output: TextIO) -> None:
     outcome = run_case(differential_case)
     try:
         encoded = json.dumps(outcome, allow_nan=False)
-    except ValueError:
-        encoded = json.dumps(failure("predict", ValueError("Prophet returned a non-finite forecast")))
+    except (TypeError, ValueError, OverflowError, MemoryError):
+        encoded = json.dumps(failure("predict", WorkerFailure("Could not encode the fitted outcome")))
     output.write(encoded)
     output.flush()
 

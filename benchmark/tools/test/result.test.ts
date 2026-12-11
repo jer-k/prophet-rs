@@ -56,7 +56,6 @@ const correctness = {
   ],
   noiseScale: 0.1,
   fitQuality: [{ name: "objective", value: 1 }],
-  persistenceMaximumAbsoluteError: 0,
 };
 
 describe("benchmark result parsing", () => {

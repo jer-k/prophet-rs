@@ -28,6 +28,7 @@ export const makeRunFixture = async () => {
       recipe: dataset.recipe,
       trainingRows: dataset.observations.length,
       predictionRows: dataset.predictionRows.length,
+      predictionTimestamps: dataset.predictionRows.map((row) => Date.parse(row.timestamp)),
       futureRows: dataset.predictionRows.length,
       horizonDays: 1,
     },
@@ -121,34 +122,41 @@ export const makeRunFixture = async () => {
       name: ImplementationResult["implementation"],
       difference: number,
       sampleScale: number,
-    ): ImplementationResult => ({
-      schemaVersion: 1,
-      implementation: name,
-      generatedAt: "2026-01-01",
-      environment: {
-        runtime: name, runtimeVersion: "fixture", operatingSystem: "Linux", architecture: "x64",
-        processor: "fixture-cpu", containerPlatform: "linux/amd64", versions: [],
-        artifactHashes: [], numericalThreads: [], resources: [], memoryMeasurement: "fixture",
-      },
-      failures: [],
-      correctness: [{
-        caseId: selectedCase.id, run: 0, status: "locally-passed", modelKind: "flat-map",
-        targetScaling: { mode: "minmax", offset: 0, scale: 1 },
-        changepointTimestamps: [], seasonalities: [], events: [], eventColumnCount: 0, regressors: [],
-        forecasts: [{
-          timestamp: Date.parse(dataset.predictionRows[0]?.timestamp ?? ""),
+    ): ImplementationResult => {
+      const forecastEvidence = {
+        forecasts: dataset.predictionRows.map((row) => ({
+          timestamp: Date.parse(row.timestamp),
           value: 3 + difference, trend: 3, additive: 0, seasonalities: [], events: [], regressors: [],
+        })),
+        noiseScale: 0.2,
+      };
+
+      return {
+        schemaVersion: 1,
+        implementation: name,
+        generatedAt: "2026-01-01",
+        environment: {
+          runtime: name, runtimeVersion: "fixture", operatingSystem: "Linux", architecture: "x64",
+          processor: "fixture-cpu", containerPlatform: "linux/amd64", versions: [],
+          artifactHashes: [], numericalThreads: [], resources: [], memoryMeasurement: "fixture",
+        },
+        failures: [],
+        correctness: [{
+          caseId: selectedCase.id, run: 0, status: "locally-passed", modelKind: "flat-map",
+          targetScaling: { mode: "minmax", offset: 0, scale: 1 },
+          changepointTimestamps: [], seasonalities: [], events: [], eventColumnCount: 0, regressors: [],
+          ...forecastEvidence,
+          fitQuality: [{ name: "normalized-noise", value: 0.2 }],
+          restoration: { inProcess: forecastEvidence, freshProcess: forecastEvidence },
         }],
-        noiseScale: 0.2, fitQuality: [{ name: "normalized-noise", value: 0.2 }],
-        persistenceMaximumAbsoluteError: 0,
-      }],
-      measurements: selectedCase.phases.map((phase) => ({
-        caseId: selectedCase.id, implementation: name, phase,
-        comparison: "equivalent-objective", evidenceId: selectedCase.workload.comparison.evidenceId,
-        run: 0, samplesNanoseconds: Array.from({ length: selectedCase.measuredIterations }, () => Math.round(1000 * sampleScale)),
-        correctness: "locally-passed",
-      })),
-    });
+        measurements: selectedCase.phases.map((phase) => ({
+          caseId: selectedCase.id, implementation: name, phase,
+          comparison: "equivalent-objective", evidenceId: selectedCase.workload.comparison.evidenceId,
+          run: 0, samplesNanoseconds: Array.from({ length: selectedCase.measuredIterations }, () => Math.round(1000 * sampleScale)),
+          correctness: "locally-passed",
+        })),
+      };
+    };
 
     const rust = implementation("prophet-rs", 0, options.rustSampleScale ?? 1);
     const python = implementation("python-prophet", options.failed ? 100 : 0, 1);

@@ -35,6 +35,15 @@ const amd64Oracle = resolveContainerPlatform("x64");
 const generated = generateCase(1);
 const carrier = {
   ...generated,
+  workload: {
+    ...generated.workload,
+    configuration: {
+      ...generated.workload.configuration,
+      seasonalities: [{ name: "weekly-custom", periodDays: 7, fourierOrder: 2, mode: "additive" as const }],
+      events: [],
+      regressors: [],
+    },
+  },
   dataset: {
     ...generated.dataset,
     predictionRows: [{ timestamp: "2024-01-02T00:00:00.000Z" }],
@@ -112,7 +121,10 @@ describe("differential judging", () => {
   });
 
   it("treats rows whose components do not align as incomparable", () => {
-    const result = judgeCase(caseWithSpan(1), fitted(1), fitted(1, undefined, "monthly"));
+    const result = judgeCase(caseWithSpan(1), fitted(1), { ...fittedOutcome(1, 0.1), forecasts: [{
+      ...forecast(1),
+      seasonalities: [...forecast(1).seasonalities, { name: "monthly", mode: "additive", value: 0 }],
+    }] });
 
     expect(result.verdict).toBe("incomparable");
     expect(result.differences).toBeUndefined();
@@ -213,7 +225,10 @@ describe("differential reports", () => {
   });
 
   it("treats fitted results with missing rows or incorrect timestamps as worker failures", () => {
-    const caseInput = generated;
+    const caseInput = {
+      ...carrier,
+      dataset: { ...carrier.dataset, predictionRows: generated.dataset.predictionRows },
+    };
     const complete = {
       ...fitted(1),
       status: "fitted" as const,
@@ -230,6 +245,15 @@ describe("differential reports", () => {
       );
       expect(report.counts["worker-failed"]).toBe(1);
     }
+  });
+
+  it("treats forecasts missing the same requested component on both sides as worker failures", () => {
+    const missing = { ...fittedOutcome(1, 0.1), forecasts: [{ ...forecast(1), seasonalities: [] }] };
+    expect(judgeCase(carrier, missing, missing)).toMatchObject({
+      verdict: "worker-failed",
+      rust: { error: "WorkerFailure" },
+      python: { error: "WorkerFailure" },
+    });
   });
 
   it("writes the differential evidence before exiting non-zero for worker failures", async () => {
@@ -273,6 +297,12 @@ fs.writeFileSync(path.join(directory, service.replace("-differential", ".jsonl")
     const lines = `${JSON.stringify(fitted(1, 2))}\n\n${JSON.stringify(failed("ValueError"))}\n`;
 
     expect(parseOutcomeLines(lines).map((outcome) => outcome.status)).toEqual(["fitted", "failed"]);
+    const { noiseScale: _omitted, ...withoutNoise } = fittedOutcome(1, 0.1);
+    expect(judgeCase(carrier, fitted(1), parseOutcomeLines(JSON.stringify(withoutNoise))[0] ?? failed("unexpected"))
+      .verdict).toBe("worker-failed");
+    expect(parseOutcomeLines(JSON.stringify(fittedOutcome(Number.NaN, 0.1)))[0]).toMatchObject({
+      status: "failed", error: "WorkerFailure",
+    });
 
     expect(() =>
       parseOutcomeLines(`${JSON.stringify({ caseId: "x", status: "done" })}\n`),
@@ -398,7 +428,10 @@ describe("oracle sensitivity", () => {
     expect(unsupported.variants.every((variant) => variant.status === "failed")).toBe(true);
 
     const misaligned = perturbedFits([[1, 0.1]]).map((outcome) =>
-      outcome.status === "fitted" ? { ...outcome, forecasts: [forecast(1, "monthly")] } : outcome,
+      outcome.status === "fitted" ? { ...outcome, forecasts: [{
+        ...forecast(1),
+        seasonalities: [...forecast(1).seasonalities, { name: "monthly" as const, mode: "additive" as const, value: 0 }],
+      }] } : outcome,
     );
 
     const incomparable = judgeOracleSensitivity(
@@ -512,6 +545,19 @@ describe("oracle sensitivity", () => {
       expect(result?.oracleCheck?.variants[7]).toMatchObject({ status: "failed", error });
     },
   );
+
+  it("rejects a malformed perturbed projection even when the other fits support sensitivity", () => {
+    const rust = [fittedOutcome(1.3, 0.25)];
+    const python = [fittedOutcome(1, 0.1)];
+    const report = buildDifferentialReport("run-1", 60, amd64Oracle, [span], rust, python);
+    const variants = perturbedFits([[1.5, 0.3]]).map((outcome, index) =>
+      index === 0 ? { ...outcome, forecasts: [{ ...forecast(1.5), seasonalities: [] }] } : outcome,
+    );
+    const checked = applyOracleChecks(report, [span], rust, python, variants);
+
+    expect(checked.results[0]).toMatchObject({ verdict: "worker-failed", oracleCheck: { sensitive: false } });
+    expect(checked.results[0]?.oracleCheck?.variants[0]).toMatchObject({ error: "WorkerFailure" });
+  });
 
   it("decodes perturbed outcomes and rejects unknown perturbations", () => {
     const [first] = perturbedFits([[1, 0.1]]);

@@ -2,8 +2,9 @@ use std::env;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,14 +46,113 @@ enum WorkerError {
   Failed(String),
 }
 
+// Linux reparents abandoned descendants to the coordinator so it can reap the full case group.
+#[cfg(target_os = "linux")]
+fn adopt_orphans() -> io::Result<()> {
+  let enabled: libc::c_ulong = 1;
+  let unused: libc::c_ulong = 0;
+  // SAFETY: prctl takes the child-subreaper option followed by four unsigned long arguments.
+  let status = unsafe {
+    libc::prctl(
+      libc::PR_SET_CHILD_SUBREAPER,
+      enabled,
+      unused,
+      unused,
+      unused,
+    )
+  };
+  if status == -1 {
+    return Err(io::Error::last_os_error());
+  }
+  Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn adopt_orphans() -> io::Result<()> {
+  Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum WorkerScope {
+  Case,
+  Nested,
+}
+
+fn finish_worker(process: &mut Child, scope: WorkerScope) -> io::Result<()> {
+  if matches!(scope, WorkerScope::Nested) {
+    let _ = process.kill();
+    process.wait()?;
+    return Ok(());
+  }
+
+  let group = process.id() as libc::pid_t;
+  // SAFETY: the worker was started as leader of its own process group.
+  let killed = unsafe { libc::killpg(group, libc::SIGKILL) };
+  if killed == -1 {
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ESRCH) {
+      return Err(error);
+    }
+  }
+  process.wait()?;
+
+  loop {
+    // SAFETY: a negative process group ID limits the wait to children in that group.
+    if unsafe { libc::waitpid(-group, std::ptr::null_mut(), 0) } != -1 {
+      continue;
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+      Some(libc::ECHILD) => return Ok(()),
+      Some(libc::EINTR) => continue,
+      _ => return Err(error),
+    }
+  }
+}
+
+fn wait_for_worker(
+  process: &mut Child,
+  scope: WorkerScope,
+  deadline: Instant,
+) -> std::result::Result<ExitStatus, WorkerError> {
+  let status = process.wait_timeout(deadline.saturating_duration_since(Instant::now()));
+  let timely = Instant::now() < deadline;
+  finish_worker(process, scope).map_err(worker_io_error)?;
+
+  match status.map_err(worker_io_error)? {
+    Some(status) if timely => Ok(status),
+    _ => Err(WorkerError::Timeout),
+  }
+}
+
+fn worker_io_error(error: io::Error) -> WorkerError {
+  WorkerError::Failed(error.to_string())
+}
+
 fn child(
   timeout_seconds: u64,
+  scope: WorkerScope,
   args: &[&str],
   payload: Option<&[u8]>,
 ) -> std::result::Result<Value, WorkerError> {
-  let failed = |error: io::Error| WorkerError::Failed(error.to_string());
-  let mut process = Command::new(env::current_exe().map_err(failed)?)
-    .args(args)
+  let deadline = Instant::now()
+    .checked_add(Duration::from_secs(timeout_seconds))
+    .ok_or_else(|| WorkerError::Failed("worker deadline is out of range".into()))?;
+  let mut command = Command::new(env::current_exe().map_err(worker_io_error)?);
+  command.args(args);
+  run_child(command, deadline, scope, payload)
+}
+
+fn run_child(
+  mut command: Command,
+  deadline: Instant,
+  worker_scope: WorkerScope,
+  payload: Option<&[u8]>,
+) -> std::result::Result<Value, WorkerError> {
+  if matches!(worker_scope, WorkerScope::Case) {
+    command.process_group(0);
+  }
+  let mut process = command
     .stdin(if payload.is_some() {
       Stdio::piped()
     } else {
@@ -61,7 +161,7 @@ fn child(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()
-    .map_err(failed)?;
+    .map_err(worker_io_error)?;
   let stdout = process
     .stdout
     .take()
@@ -85,23 +185,16 @@ fn child(
       _ => Ok(()),
     });
 
-    let status = match process.wait_timeout(Duration::from_secs(timeout_seconds)) {
-      Ok(Some(status)) => status,
-      result => {
-        let _ = process.kill();
-        let _ = process.wait();
-        return Err(result.err().map_or(WorkerError::Timeout, failed));
-      }
-    };
+    let status = wait_for_worker(&mut process, worker_scope, deadline)?;
 
     let stdout = out
       .join()
       .map_err(|_| WorkerError::Failed("worker output reader panicked".into()))?
-      .map_err(failed)?;
+      .map_err(worker_io_error)?;
     let stderr = err
       .join()
       .map_err(|_| WorkerError::Failed("worker error reader panicked".into()))?
-      .map_err(failed)?;
+      .map_err(worker_io_error)?;
     if !status.success() {
       let details: String = String::from_utf8_lossy(&stderr)
         .trim()
@@ -117,13 +210,17 @@ fn child(
     writer
       .join()
       .map_err(|_| WorkerError::Failed("worker input writer panicked".into()))?
-      .map_err(failed)?;
+      .map_err(worker_io_error)?;
     if stdout.len() as u64 > MAX_WORKER_BYTES {
       return Err(WorkerError::Failed(
         "worker exceeded the protocol size limit".into(),
       ));
     }
-    parse_worker_protocol(&stdout)
+    let output = parse_worker_protocol(&stdout);
+    if Instant::now() >= deadline {
+      return Err(WorkerError::Timeout);
+    }
+    output
   })
 }
 
@@ -143,11 +240,16 @@ fn parse_worker_protocol(stdout: &[u8]) -> std::result::Result<Value, WorkerErro
 }
 
 fn fresh(case: &Case, case_path: &str, mode: &str, payload: Option<&[u8]>) -> Result<Value> {
-  let output =
-    child(case.timeout_seconds, &[mode, case_path], payload).map_err(|error| match error {
-      WorkerError::Timeout => format!("{mode} worker exceeded {} seconds", case.timeout_seconds),
-      WorkerError::Failed(error) => format!("{mode} worker failed: {error}"),
-    })?;
+  let output = child(
+    case.timeout_seconds,
+    WorkerScope::Nested,
+    &[mode, case_path],
+    payload,
+  )
+  .map_err(|error| match error {
+    WorkerError::Timeout => format!("{mode} worker exceeded {} seconds", case.timeout_seconds),
+    WorkerError::Failed(error) => format!("{mode} worker failed: {error}"),
+  })?;
 
   // Verification modes return projections that their callers decode and compare.
   if !mode.starts_with("--verify-") {
@@ -368,6 +470,7 @@ fn environment() -> Result<Value> {
 }
 
 fn coordinate() -> Result<()> {
+  adopt_orphans()?;
   let stage = env::var("BENCHMARK_STAGE").unwrap_or_else(|_| "all".into());
   ensure(
     matches!(stage.as_str(), "all" | "correctness" | "timing"),
@@ -413,6 +516,7 @@ fn coordinate() -> Result<()> {
     for run in 0..case.independent_runs {
       let output = child(
         case.timeout_seconds,
+        WorkerScope::Case,
         &["--worker", case_path, &run.to_string(), &stage],
         None,
       );
@@ -454,7 +558,7 @@ fn coordinate() -> Result<()> {
   result["environment"] = environment()?;
   result["measurements"] = json!(measurements);
   let mut file = BufWriter::new(File::create(output)?);
-  serde_json::to_writer_pretty(&mut file, &result)?;
+  serde_json::to_writer(&mut file, &result)?;
   writeln!(file)?;
   file.flush()?;
   Ok(())
@@ -483,7 +587,7 @@ fn differential_case(case: &DifferentialCase) -> Value {
       Some(_) => true,
     };
     let mut outcome = json!({ "caseId": case.id, "status": "failed", "stage": stage,
-      "error": if model_error.is_some() { "ProphetError" } else { "AdapterError" },
+      "error": if model_error.is_some() { "ProphetError" } else { "WorkerFailure" },
       "message": error.to_string().chars().take(500).collect::<String>(), "seconds": seconds() });
     if rejected {
       outcome["rejected"] = json!(true);
@@ -516,6 +620,7 @@ fn differential_case(case: &DifferentialCase) -> Value {
 }
 
 fn differential() -> Result<()> {
+  adopt_orphans()?;
   #[derive(Deserialize)]
   struct CaseId<'a> {
     id: &'a str,
@@ -539,6 +644,7 @@ fn differential() -> Result<()> {
     let start = Instant::now();
     let outcome = match child(
       timeout_seconds,
+      WorkerScope::Case,
       &["--differential-worker"],
       Some(case.get().as_bytes()),
     ) {
@@ -605,7 +711,7 @@ fn process_phase(case: &Case, dataset: &Dataset, mode: &str) -> Result<Value> {
     let forecast = model.predict(&input.future.rows())?;
     if mode.starts_with("--verify") {
       let saved = SavedModel::new(&model)?;
-      return Ok(json!(saved.forecasts(&forecast, &input.future.timestamps)?));
+      return saved.forecast_evidence(&forecast, &input.future.timestamps);
     }
     ensure(
       forecast.yhat.len() == length,
@@ -667,6 +773,56 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn completed_worker_is_rejected_after_the_absolute_deadline() {
+    let mut process = Command::new("true").process_group(0).spawn().unwrap();
+    assert!(process.wait().unwrap().success());
+    assert!(matches!(
+      wait_for_worker(&mut process, WorkerScope::Case, Instant::now()),
+      Err(WorkerError::Timeout)
+    ));
+  }
+
+  #[test]
+  fn case_group_is_terminated_when_worker_exits_or_times_out() {
+    adopt_orphans().unwrap();
+
+    // Leave a nested process holding both protocol pipes open when the worker exits.
+    let mut exits = Command::new("sh");
+    exits.args([
+      "-c",
+      &format!(r#"sleep 30 & printf '%s{{"descendant":%s}}\n' '{PROTOCOL}' "$!""#),
+    ]);
+    let output = run_child(
+      exits,
+      Instant::now() + Duration::from_secs(5),
+      WorkerScope::Case,
+      None,
+    )
+    .unwrap();
+    let descendant = output["descendant"].as_i64().unwrap() as libc::pid_t;
+    if cfg!(target_os = "linux") {
+      // SAFETY: signal 0 probes the recorded process without sending a signal.
+      assert_eq!(unsafe { libc::kill(descendant, 0) }, -1);
+      assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    let mut hangs = Command::new("sh");
+    hangs.args(["-c", "sleep 30 & wait"]);
+    let started = Instant::now();
+    let output = run_child(
+      hangs,
+      started + Duration::from_millis(250),
+      WorkerScope::Case,
+      None,
+    );
+    assert!(matches!(output, Err(WorkerError::Timeout)));
+    assert!(
+      started.elapsed() < Duration::from_secs(10),
+      "a descendant held the worker pipes open"
+    );
+  }
 
   #[test]
   fn fresh_worker_requires_a_complete_success_acknowledgement() {

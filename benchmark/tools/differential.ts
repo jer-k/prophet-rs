@@ -12,7 +12,7 @@ import {
   sameForecastLayout,
   type QuantityDifferences,
 } from "./report.ts";
-import { ForecastProjectionSchema, type ForecastProjection } from "./result.ts";
+import { ForecastEvidenceSchema, parseRequestedForecast, type ForecastProjection } from "./result.ts";
 
 const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 
@@ -31,7 +31,7 @@ export type DifferentialCase = typeof DifferentialCaseSchema.Type;
 const FittedOutcomeSchema = Schema.Struct({
   caseId: Schema.String,
   status: Schema.Literal("fitted"),
-  forecasts: Schema.Array(ForecastProjectionSchema),
+  ...ForecastEvidenceSchema.fields,
   noiseScale: Schema.Finite,
   seconds: NonNegativeFinite,
 });
@@ -61,11 +61,29 @@ export type DifferentialOutcome = typeof DifferentialOutcomeSchema.Type;
 const decodeJsonLines = <Line>(
   schema: Schema.Codec<Line, unknown>,
   contents: string,
-): ReadonlyArray<Line> =>
-  contents
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => Schema.decodeUnknownSync(schema)(JSON.parse(line)));
+): ReadonlyArray<Line> => {
+  const decode = Schema.decodeUnknownResult(schema);
+  const envelope = Schema.decodeUnknownResult(Schema.Struct({
+    caseId: Schema.String,
+    status: Schema.Literal("fitted"),
+    seconds: NonNegativeFinite,
+    perturbation: Schema.optionalKey(Schema.String),
+  }));
+
+  return contents.split("\n").filter((line) => line.trim() !== "").map((line) => {
+    const input: unknown = JSON.parse(line);
+    const result = decode(input);
+    if (result._tag === "Success") return result.success;
+
+    const fitted = envelope(input);
+    if (fitted._tag === "Failure") throw result.failure;
+
+    return Schema.decodeUnknownSync(schema)({
+      ...fitted.success,
+      ...forecastProtocolFailure(fitted.success, "Malformed fitted forecast evidence."),
+    });
+  });
+};
 
 /** Decode one JSON-lines outcome file written by an implementation runner. */
 export const parseOutcomeLines = (contents: string): ReadonlyArray<DifferentialOutcome> =>
@@ -366,32 +384,37 @@ const forecastVerdict = (
   return gap < -tolerances.noise ? "python-worse-fit" : "equivalent-fit";
 };
 
-const workerFailed = (outcome: DifferentialOutcome): boolean =>
+const workerFailed = (outcome: OutcomeSummary): boolean =>
   outcome.status === "failed" &&
   (outcome.error === "WorkerFailure" || outcome.error === "CaseTimeout");
 
-const incompleteForecast = (
-  request: DifferentialCase,
-  outcome: DifferentialOutcome,
-): boolean => {
-  if (outcome.status !== "fitted") return false;
-
-  const rows = request.dataset.predictionRows;
-  return (
-    rows.length === 0 ||
-    outcome.forecasts.length !== rows.length ||
-    rows.some((row, index) => Date.parse(row.timestamp) !== outcome.forecasts[index]?.timestamp)
-  );
-};
-
-const forecastProtocolFailure = (outcome: DifferentialOutcome): DifferentialFailure => ({
+const forecastProtocolFailure = (
+  outcome: Pick<DifferentialOutcome, "caseId" | "seconds">,
+  message: string,
+): DifferentialFailure => ({
   caseId: outcome.caseId,
   status: "failed",
   stage: "predict",
   error: "WorkerFailure",
-  message: "Fitted forecast does not contain the requested rows and timestamps in order",
+  message,
   seconds: outcome.seconds,
 });
+
+const invalidForecastOutcome = (
+  request: DifferentialCase,
+  outcome: DifferentialOutcome,
+): DifferentialFailure | undefined => {
+  if (outcome.status !== "fitted") return undefined;
+
+  const rows = request.dataset.predictionRows;
+  const forecast = parseRequestedForecast({
+    workload: request.workload,
+    rows: rows.length,
+    timestamps: rows.map((row) => Date.parse(row.timestamp)),
+  }, outcome);
+
+  return "error" in forecast ? forecastProtocolFailure(outcome, forecast.error) : undefined;
+};
 
 /** Judge one case from both implementations' outcomes. */
 export const judgeCase = (
@@ -400,12 +423,8 @@ export const judgeCase = (
   pythonOutcome: DifferentialOutcome,
   tolerances: DifferentialTolerances = defaultDifferentialTolerances,
 ): DifferentialCaseResult => {
-  const rust = incompleteForecast(differentialCase, rustOutcome)
-    ? forecastProtocolFailure(rustOutcome)
-    : rustOutcome;
-  const python = incompleteForecast(differentialCase, pythonOutcome)
-    ? forecastProtocolFailure(pythonOutcome)
-    : pythonOutcome;
+  const rust = invalidForecastOutcome(differentialCase, rustOutcome) ?? rustOutcome;
+  const python = invalidForecastOutcome(differentialCase, pythonOutcome) ?? pythonOutcome;
 
   const base = {
     caseId: differentialCase.id,
@@ -511,13 +530,19 @@ export const judgeOracleSensitivity = (
   tolerances: DifferentialTolerances = defaultDifferentialTolerances,
 ): OracleSensitivityEvidence => {
   const span = targetSpan(differentialCase.dataset);
+  const failedBase = invalidForecastOutcome(differentialCase, rust) !== undefined ||
+    invalidForecastOutcome(differentialCase, python) !== undefined;
+  const outcomes = perturbed.map((outcome): PerturbedOutcome => {
+    const failure = invalidForecastOutcome(differentialCase, outcome);
+    return failure === undefined ? outcome : { ...failure, perturbation: outcome.perturbation };
+  });
 
-  const variants = perturbed.map((outcome): OracleVariantSummary => {
+  const variants = outcomes.map((outcome): OracleVariantSummary => {
     if (outcome.status === "failed") {
       return summarizeFailure(outcome);
     }
 
-    return sameLayout(rust.forecasts, outcome.forecasts)
+    return !failedBase && sameLayout(rust.forecasts, outcome.forecasts)
       ? {
           perturbation: outcome.perturbation,
           status: "fitted",
@@ -526,9 +551,23 @@ export const judgeOracleSensitivity = (
       : { perturbation: outcome.perturbation, status: "incomparable" };
   });
 
+  if (failedBase) {
+    return {
+      originalVerdict: "worker-failed",
+      sensitive: false,
+      rustNoise: 0,
+      noiseSpread: { minimum: 0, maximum: 0 },
+      noiseWithinSpread: false,
+      forecastExcess: Number.POSITIVE_INFINITY,
+      forecastWithinSpread: false,
+      variants,
+      indicators: targetIndicators(differentialCase.dataset),
+    };
+  }
+
   const oracles = [
     python,
-    ...perturbed.filter(
+    ...outcomes.filter(
       (outcome): outcome is Extract<PerturbedOutcome, { status: "fitted" }> =>
         outcome.status === "fitted" && sameLayout(rust.forecasts, outcome.forecasts),
     ),
@@ -563,7 +602,7 @@ export const judgeOracleSensitivity = (
   return {
     originalVerdict,
     sensitive:
-      !perturbed.some(workerFailed) &&
+      !outcomes.some(workerFailed) &&
       oracles.length > 1 &&
       noiseWithinSpread &&
       forecastWithinSpread,
@@ -611,13 +650,7 @@ export const applyOracleChecks = (
       return result;
     }
 
-    const perturbed = perturbedOutcomes
-      .filter((outcome) => outcome.caseId === result.caseId)
-      .map((outcome): PerturbedOutcome =>
-        incompleteForecast(differentialCase, outcome)
-          ? { ...forecastProtocolFailure(outcome), perturbation: outcome.perturbation }
-          : outcome,
-      );
+    const perturbed = perturbedOutcomes.filter((outcome) => outcome.caseId === result.caseId);
 
     if (
       perturbed.length !== oraclePerturbations.length ||
@@ -637,7 +670,9 @@ export const applyOracleChecks = (
 
     return {
       ...result,
-      verdict: perturbed.some(workerFailed)
+      verdict: oracleCheck.originalVerdict === "worker-failed" ||
+        oracleCheck.variants.some((variant) =>
+          variant.status === "failed" && workerFailed(variant))
         ? ("worker-failed" as const)
         : oracleCheck.sensitive
           ? ("oracle-sensitive" as const)

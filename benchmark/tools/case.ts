@@ -431,6 +431,7 @@ export const BenchmarkCaseSchema = Schema.Struct({
       sha256: NonEmptyString,
       trainingRows: PositiveInteger,
       predictionRows: PositiveInteger,
+      predictionTimestamps: Schema.optionalKey(Schema.Array(Schema.Int)),
       futureRows: NonNegativeInteger,
       horizonDays: NonNegativeFinite,
     }),

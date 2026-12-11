@@ -32,7 +32,6 @@ pub struct Case {
   pub warmup_iterations: usize,
   #[serde(default)]
   pub timeout_seconds: u64,
-  pub correctness_tolerances: Option<Tolerances>,
   row_selection: Option<RowSelection>,
   dataset_identity: Option<DatasetIdentity>,
   pub calendar_snapshot: Option<CalendarSnapshot>,
@@ -232,16 +231,6 @@ pub struct Mcmc {
 pub struct Plan {
   pub horizon_ms: i64,
   pub cutoffs: Vec<String>,
-}
-
-#[derive(Deserialize)]
-pub struct Tolerances {
-  pub persistence: Tolerance,
-}
-
-#[derive(Deserialize)]
-pub struct Tolerance {
-  pub absolute: f64,
 }
 
 #[derive(Deserialize)]

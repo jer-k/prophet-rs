@@ -12,6 +12,7 @@ import {
   parseImplementationResult,
   parseRunManifest,
   type CorrectnessProjection,
+  type ForecastProjection,
 } from "../result.ts";
 
 const environment = {
@@ -48,6 +49,28 @@ const forecast = {
   regressors: [],
 };
 
+const forecastEvidence = (forecasts: ReadonlyArray<ForecastProjection>, noiseScale?: number) => {
+  const evidence = noiseScale === undefined ? { forecasts } : { forecasts, noiseScale };
+  return { ...evidence, forecasts: [...forecasts], restoration: { inProcess: evidence, freshProcess: evidence } };
+};
+
+const identityFor = (timestamps: ReadonlyArray<number>) => ({
+  recipe: "test",
+  sha256: "test-sha256",
+  trainingRows: 20,
+  predictionRows: timestamps.length,
+  predictionTimestamps: timestamps,
+  futureRows: timestamps.length,
+  horizonDays: 1,
+});
+
+const parseReportCases = (input: unknown) => parseBenchmarkCases(input).pipe(
+  Effect.map((cases) => cases.map((item) => ({
+    ...item,
+    datasetIdentity: item.datasetIdentity ?? identityFor([forecast.timestamp]),
+  }))),
+);
+
 const correctness = {
   caseId: "fixed",
   run: 0,
@@ -57,8 +80,7 @@ const correctness = {
   seasonalities: [],
   events: [],
   regressors: [],
-  forecasts: [forecast],
-  persistenceMaximumAbsoluteError: 0,
+  ...forecastEvidence([forecast]),
 };
 
 const makeResultInput = (implementation: "prophet-rs" | "python-prophet", value: number) => ({
@@ -140,7 +162,7 @@ const optimizerResultInput = (
   fitQuality: ReadonlyArray<{ readonly name: string; readonly value: number }>,
 ) => ({
   ...makeResultInput(implementation, 100),
-  correctness: [{ ...correctness, modelKind: "linear-piecewise-map", noiseScale: 0.2, fitQuality }],
+  correctness: [{ ...correctness, modelKind: "linear-piecewise-map", ...forecastEvidence([forecast], 0.2), fitQuality }],
   measurements: [
     {
       ...makeResultInput(implementation, 100).measurements[0],
@@ -159,7 +181,7 @@ const optimizerReport = async (
 
   const [cases, manifest, rustResult, pythonResult] = await Promise.all([
     Effect.runPromise(
-      parseBenchmarkCases([
+      parseReportCases([
         {
           ...optimizerCase,
           id: "fixed",
@@ -183,6 +205,79 @@ const optimizerReport = async (
     new Set([optimizerEvidence]),
   );
 };
+
+describe("forecast worker protocol", () => {
+  it("requires every requested row, component and noise scale on both sides and in replay", async () => {
+    if (optimizerCase === undefined || optimizerCase.workload.kind !== "map") {
+      throw new Error("Expected frozen MAP case");
+    }
+    const workload = optimizerCase.workload;
+    const cases = await Effect.runPromise(parseReportCases([{
+      ...optimizerCase,
+      id: "fixed",
+      independentRuns: 1,
+      measuredIterations: 3,
+      phases: ["warm-predict"],
+      workload: {
+        ...workload,
+        configuration: {
+          ...workload.configuration,
+          seasonalities: [{ name: "weekly-custom", periodDays: 7, fourierOrder: 2 }],
+        },
+      },
+    }]));
+    const manifest = await Effect.runPromise(parseRunManifest(manifestInput));
+    const row: ForecastProjection = {
+      ...forecast,
+      seasonalities: [{ name: "weekly-custom", mode: "additive", value: 0 }],
+    };
+    const valid = { ...optimizerResultInput("prophet-rs", optimizerQualityEntries).correctness[0],
+      ...forecastEvidence([row], 0.2) };
+    const input = async (name: "prophet-rs" | "python-prophet") =>
+      Effect.runPromise(parseImplementationResult({
+        ...optimizerResultInput(name, optimizerQualityEntries),
+        correctness: [valid],
+      }));
+    const [rust, python] = await Promise.all([input("prophet-rs"), input("python-prophet")]);
+    const projection = rust.correctness[0];
+    const replay = projection?.restoration;
+    if (projection === undefined || replay === undefined) throw new Error("Missing fixture");
+
+    const build = (left: CorrectnessProjection, right: CorrectnessProjection) => buildBenchmarkReport(
+      manifest, cases, { ...rust, correctness: [left] }, { ...python, correctness: [right] },
+      new Set([optimizerEvidence]),
+    );
+    expect(build(projection, projection).correctness[0]?.status).toBe("passed");
+
+    const { noiseScale: _omitted, ...withoutNoise } = projection;
+    const withoutComponent = { ...row, seasonalities: [] };
+    for (const corrupted of [
+      { ...projection, forecasts: [] },
+      withoutNoise,
+      { ...projection, forecasts: [withoutComponent] },
+      { ...projection, forecasts: [{ ...row, seasonalities: [
+        { name: "weekly-custom", mode: "multiplicative" as const, factor: 0, contribution: 0 },
+      ] }] },
+    ]) {
+      const recorded = build(corrupted, corrupted);
+      expect(recorded.correctness[0]?.note).toContain("Worker protocol failure");
+      expect(recorded.timings).toEqual([]);
+    }
+
+    for (const corrupted of [
+      { ...withoutComponent, timestamp: row.timestamp + 1 },
+      withoutComponent,
+      { ...row, value: Number.NaN },
+    ]) {
+      const invalidReplay = { ...projection, restoration: {
+        ...replay,
+        freshProcess: { ...replay.freshProcess, forecasts: [corrupted] },
+      } };
+      expect(build(invalidReplay, projection).correctness[0]?.note).toContain("Worker protocol failure");
+      expect(build(projection, invalidReplay).correctness[0]?.note).toContain("Worker protocol failure");
+    }
+  });
+});
 
 describe("linear fit-quality acceptance with deferred stationarity", () => {
   const outputFirst = {
@@ -289,7 +384,7 @@ describe("linear fit-quality acceptance with deferred stationarity", () => {
     if (optimizerCase === undefined) throw new Error("Expected frozen automatic linear case");
 
     const cases = await Effect.runPromise(
-      parseBenchmarkCases([
+      parseReportCases([
         {
           ...optimizerCase,
           id: "fixed",
@@ -310,7 +405,12 @@ describe("linear fit-quality acceptance with deferred stationarity", () => {
     for (const mismatch of [
       { forecasts: [{ ...forecast, value: 20, trend: 20 }] },
       { modelKind: "unexpected" },
-      { persistenceMaximumAbsoluteError: 1 },
+      {
+        restoration: {
+          inProcess: { forecasts: [forecast], noiseScale: 0.2 },
+          freshProcess: { forecasts: [{ ...forecast, value: 4 }], noiseScale: 0.2 },
+        },
+      },
       { run: 1 },
     ]) {
       const input = optimizerResultInput("python-prophet", optimizerQualityEntries);
@@ -357,7 +457,7 @@ describe("benchmark reporting", () => {
     };
 
     const declarations = await Effect.runPromise(
-      parseBenchmarkCases([
+      parseReportCases([
         {
           ...caseInput,
           calendarSnapshot: snapshot,
@@ -406,6 +506,7 @@ describe("benchmark reporting", () => {
             {
               ...correctness,
               modelKind: "flat-map",
+              ...forecastEvidence([forecast], 0.2),
               fitQuality: [{ name: "objective", value: 1 }],
               eventColumnCount: 0,
               serializedModelBytes: implementation === "prophet-rs" ? 2000 : 1000,
@@ -509,7 +610,7 @@ describe("benchmark reporting", () => {
     };
 
     const [cases, manifest, rust, python] = await Promise.all([
-      Effect.runPromise(parseBenchmarkCases([{ ...evaluationCase, independentRuns: 1 }])),
+      Effect.runPromise(parseReportCases([{ ...evaluationCase, independentRuns: 1 }])),
       Effect.runPromise(parseRunManifest({ ...manifestInput, selectedCases: [caseId] })),
       Effect.runPromise(parseImplementationResult(resultInput("prophet-rs"))),
       Effect.runPromise(parseImplementationResult(resultInput("python-prophet"))),
@@ -560,7 +661,7 @@ describe("benchmark reporting", () => {
     "rejects %s final timing evidence and suppresses both implementations' timings",
     async (variant) => {
       const [cases, manifest, rust, python] = await Promise.all([
-        Effect.runPromise(parseBenchmarkCases([caseInput])),
+        Effect.runPromise(parseReportCases([caseInput])),
         Effect.runPromise(parseRunManifest(manifestInput)),
         Effect.runPromise(parseImplementationResult(makeResultInput("prophet-rs", 10))),
         Effect.runPromise(parseImplementationResult(makeResultInput("python-prophet", 100))),
@@ -592,7 +693,7 @@ describe("benchmark reporting", () => {
       correctness: [{ ...correctness, caseId, evaluation }],
     });
     const [cases, manifest, rust, python] = await Promise.all([
-      Effect.runPromise(parseBenchmarkCases([{ ...evaluationCase, independentRuns: 1 }])),
+      Effect.runPromise(parseReportCases([{ ...evaluationCase, independentRuns: 1 }])),
       Effect.runPromise(parseRunManifest({ ...manifestInput, selectedCases: [caseId] })),
       Effect.runPromise(parseImplementationResult(input("prophet-rs"))),
       Effect.runPromise(parseImplementationResult(input("python-prophet"))),
@@ -602,13 +703,13 @@ describe("benchmark reporting", () => {
     );
 
     expect(report.correctness[0]).toMatchObject({
-      caseId, status: "failed", note: "Evaluation cutoff, fold or row dimensions differ.",
+      caseId, status: "failed", note: expect.stringContaining("Evaluation forecast evidence is missing or incomplete"),
     });
   });
 
   it("reports accepted absolute timings and native provenance without rankings", async () => {
     const [cases, manifest, rustResult, pythonResult] = await Promise.all([
-      Effect.runPromise(parseBenchmarkCases([caseInput])),
+      Effect.runPromise(parseReportCases([caseInput])),
       Effect.runPromise(parseRunManifest(manifestInput)),
       Effect.runPromise(parseImplementationResult(makeResultInput("prophet-rs", 10))),
       Effect.runPromise(parseImplementationResult(makeResultInput("python-prophet", 100))),
@@ -659,7 +760,7 @@ describe("benchmark reporting", () => {
       };
 
       const [cases, manifest, rustResult, pythonResult] = await Promise.all([
-        Effect.runPromise(parseBenchmarkCases([caseInput])),
+        Effect.runPromise(parseReportCases([caseInput])),
         Effect.runPromise(parseRunManifest(manifestInput)),
         Effect.runPromise(parseImplementationResult(withChangepoints("prophet-rs", []))),
         Effect.runPromise(
@@ -681,7 +782,7 @@ describe("benchmark reporting", () => {
 
   it("suppresses all timings when a cross-language quantity fails", async () => {
     const [cases, manifest, rustResult] = await Promise.all([
-      Effect.runPromise(parseBenchmarkCases([caseInput])),
+      Effect.runPromise(parseReportCases([caseInput])),
       Effect.runPromise(parseRunManifest(manifestInput)),
       Effect.runPromise(parseImplementationResult(makeResultInput("prophet-rs", 10))),
     ]);
@@ -710,7 +811,7 @@ describe("benchmark reporting", () => {
 
   it("rejects mismatched multiplicative forecasts before accepting timings", async () => {
     const [cases, manifest, rustResult] = await Promise.all([
-      Effect.runPromise(parseBenchmarkCases([caseInput])),
+      Effect.runPromise(parseReportCases([caseInput])),
       Effect.runPromise(parseRunManifest(manifestInput)),
       Effect.runPromise(parseImplementationResult(makeResultInput("prophet-rs", 10))),
     ]);
@@ -749,9 +850,21 @@ describe("benchmark reporting", () => {
       throw new Error("Missing declared uncertainty case");
     }
 
+    const forecasts = Array.from({ length: 8 }, (_, index): ForecastProjection => ({
+      ...forecast,
+      timestamp: forecast.timestamp + index * 86_400_000,
+      seasonalities: ["yearly", "weekly"].map((name) => ({ name, mode: "additive", value: 0 })),
+    }));
+
     const [cases, manifest] = await Promise.all([
       Effect.runPromise(
-        parseBenchmarkCases([{ ...selected, phases: ["warm-uncertainty"], independentRuns: 1, measuredIterations: 3 }]),
+        parseReportCases([{
+          ...selected,
+          phases: ["warm-uncertainty"],
+          independentRuns: 1,
+          measuredIterations: 3,
+          datasetIdentity: identityFor(forecasts.map((row) => row.timestamp)),
+        }]),
       ),
       Effect.runPromise(parseRunManifest(manifestInput)),
     ]);
@@ -763,7 +876,7 @@ describe("benchmark reporting", () => {
           ...correctness,
           caseId: selected.id,
           modelKind: "linear-piecewise-map",
-          noiseScale: 0.2,
+          ...forecastEvidence(forecasts, 0.2),
           fitQuality: optimizerQualityEntries,
         },
       ],
@@ -873,7 +986,7 @@ describe("benchmark reporting", () => {
     }
 
     const [cases, manifest] = await Promise.all([
-      Effect.runPromise(parseBenchmarkCases([{
+      Effect.runPromise(parseReportCases([{
           ...selected, phases: ["warm-fit", "warm-uncertainty"], independentRuns: 1, measuredIterations: 3,
         }])),
       Effect.runPromise(parseRunManifest(manifestInput)),
@@ -912,8 +1025,14 @@ describe("benchmark reporting", () => {
           ...correctness,
           caseId: selected.id,
           modelKind: "linear-piecewise-mcmc",
-          noiseScale: 0.2,
-          forecasts: [{ ...forecast, value: overrides.value ?? 3, trend: overrides.value ?? 3 }],
+          ...forecastEvidence([{
+            ...forecast,
+            value: overrides.value ?? 3,
+            trend: overrides.value ?? 3,
+            seasonalities: [{ name: "weekly-custom", mode: "multiplicative", factor: 0, contribution: 0 }],
+            events: [{ name: "campaign", mode: "additive", value: 0 }],
+            regressors: [{ name: "promotion", mode: "multiplicative", factor: 0, contribution: 0 }],
+          }], 0.2),
           fitQuality: overrides.fitQuality ?? quality,
           uncertainty: overrides.checks ?? checks,
         },
@@ -1013,13 +1132,20 @@ describe("benchmark reporting", () => {
       throw new Error("Missing declared anomaly case");
     }
 
+    const forecasts = Array.from({ length: 4 }, (_, index): ForecastProjection => ({
+      ...forecast,
+      timestamp: Date.UTC(2020, 0, 1 + index),
+      seasonalities: [{ name: "weekly", mode: "additive", value: 0 }],
+    }));
     const outlier = Date.UTC(2020, 0, 2);
 
     const [cases, manifest] = await Promise.all([
       Effect.runPromise(
-        parseBenchmarkCases([
+        parseReportCases([
           {
             ...selected,
+            datasetIdentity: { ...identityFor(forecasts.map((row) => row.timestamp)),
+              trainingRows: selected.rowSelection?.historical ?? 4 },
             workload: {
               ...selected.workload,
               anomalies: { expected: [new Date(outlier).toISOString()] },
@@ -1076,7 +1202,7 @@ describe("benchmark reporting", () => {
         ...correctness,
         caseId: selected.id,
         modelKind: "linear-piecewise-map",
-        noiseScale: 0.2,
+        ...forecastEvidence(forecasts, 0.2),
         fitQuality: optimizerQualityEntries,
         uncertainty: { ...uncertainty, intervals: ownIntervals },
       };
@@ -1174,7 +1300,7 @@ describe("benchmark reporting", () => {
 
   it("rejects metadata disagreement before accepting timing rows", async () => {
     const [cases, manifest, rustResult] = await Promise.all([
-      Effect.runPromise(parseBenchmarkCases([caseInput])),
+      Effect.runPromise(parseReportCases([caseInput])),
       Effect.runPromise(parseRunManifest(manifestInput)),
       Effect.runPromise(parseImplementationResult(makeResultInput("prophet-rs", 10))),
     ]);

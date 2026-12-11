@@ -47,11 +47,15 @@ Apple Silicon uses `linux/arm64`; x64 uses `linux/amd64`. An explicit
 [differential comparison](#differential-comparison) uses `linux/amd64` on every host instead
 ([Oracle platform](#oracle-platform)).
 
-Each run freezes **only selected cases**, including configuration, gates and input hashes.
+Each run freezes **only selected cases**, including configuration, gates, input hashes and
+requested forecast timestamps in order.
 Before starting workers, the harness writes a temporary JSON file for each case. Both adapters
 read the same file for each fresh process, including cold and restored measurements.
-Both adapters pass independent correctness checks and the cross-language eligibility gate
-before timing. The final report requires one valid measurement per implementation, case, independent
+The report checks each worker's original, in-process restored and fresh-process restored
+forecast against the case request before comparing values. This requires the complete row
+sequence, explicitly configured components in their requested modes, finite values and the
+required fitted noise scale. Cases pass the adapter checks and the cross-language eligibility
+gate before timing. The final report requires one valid measurement per implementation, case, independent
 run and declared phase, with the declared sample count. Missing, duplicate or invalid timing
 evidence fails the case and suppresses all its timings. Incomplete infrastructure attempts stay
 local and cannot be retained as complete evidence.
@@ -67,7 +71,7 @@ results/runs/<run-id>/
   report.md
 ```
 
-Raw samples and correctness projections belong to the two adapter files. `report.json` and
+The two compact adapter JSON files contain raw samples and correctness projections. `report.json` and
 `report.md` are derived summaries; no additional `records.jsonl` export or per-run dataset copy
 is written. Retained snapshots preserve the original raw adapter records and recorded hashes.
 
@@ -115,9 +119,12 @@ npm run benchmark:results
 ```
 
 Review correctness, failures, input/configuration identities, environment, git state and raw
-samples before retention. The tool checks selected-case completeness, each eligible case's full
-timing matrix, input hashes and the exact shared input bytes committed in HEAD. It refuses existing
-destinations. Cases rejected by the correctness gate may still be retained with their failure evidence. Naming an emulated or dirty snapshot does not make it a native/clean release baseline.
+samples before retention. Every recorded pass requires exactly one valid projection from each
+implementation and independent run, zero raw worker failures for the case, and a timing summary
+that agrees with the full raw sample matrix. Retention checks this evidence and the exact shared
+input bytes committed in HEAD. It preserves the original gate decision and refuses existing
+destinations. Cases rejected by the correctness gate may still be retained with their failure evidence.
+Emulated or dirty snapshots carry that provenance when named as baselines.
 `benchmark:baseline` is an alias for the retention command; baseline pointers change only with
 `--baseline`. Local comparisons are never included in the checked-in results overview.
 
@@ -252,11 +259,12 @@ seasonalities, events, regressors, logistic capacities and floors, and explicit 
 changepoints. About one case in six uses only library defaults. Both libraries run through the
 benchmark images: prophet-rs via the Rust adapter and Python via the benchmark adapter's
 `configure_model`, `fit_model` and `forecast_projection`, so a case means the same thing here as
-in a benchmark. Each Rust case runs in a fresh process so a timeout or crash leaves subsequent
-cases available. Both adapters use the deadline specified by `DIFFERENTIAL_CASE_TIMEOUT_SECONDS`
-(300 seconds by default). Python checks the absolute deadline before accepting an outcome and
-cleans up the case process group after every worker exit. A CmdStan signal or unusable optimizer
-CSV is a worker failure. Signal handling runs before Prophet can retry with Newton.
+in a benchmark. Both adapters isolate each case in a worker process group and terminate and reap
+the group on timeout and after each worker exit. They apply the absolute deadline specified by
+`DIFFERENTIAL_CASE_TIMEOUT_SECONDS` (300 seconds by default) before accepting an outcome.
+The same forecast validation covers the original fits and each perturbed oracle fit.
+Allocation failures, fitted outcomes that cannot be encoded, and unusable optimizer CSVs are
+worker failures. A CmdStan signal is also a worker failure and stops Prophet's Newton retry.
 
 The judge requires exactly one outcome per requested case from each implementation. A fitted
 outcome must include the requested forecast rows and timestamps in order. Incomplete fits are

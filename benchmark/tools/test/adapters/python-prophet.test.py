@@ -560,6 +560,43 @@ RunSet.cmd = cmd
                     self.assertIn("CmdStan terminated by signal", child.stderr)
                     self.assertNotIn(adapter["PROTOCOL_PREFIX"], child.stdout)
 
+    def test_warm_fit_validates_every_optimizer_result_outside_the_timer(self):
+        case = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
+        dataset = adapter["load_dataset"](case)
+        training, _ = adapter["prepare_input"](dataset)
+        measurement = adapter["measure"].__globals__
+        original_clock = measurement["time"].perf_counter_ns
+        original_validate = measurement["validate_optimizer_output"]
+        events = []
+        now = 0
+
+        def clock():
+            events.append("clock")
+            return now
+
+        def validate(*output):
+            nonlocal now
+            events.append("validate")
+            now += 100
+            original_validate(*output)
+
+        def fit():
+            nonlocal now
+            events.append("fit")
+            model = adapter["fit_model"](training, case)
+            now += 5
+            return model
+
+        measurement["time"].perf_counter_ns = clock
+        measurement["validate_optimizer_output"] = validate
+        try:
+            samples = adapter["measure"]({**case, "warmupIterations": 1, "measuredIterations": 2}, fit)
+        finally:
+            measurement["time"].perf_counter_ns = original_clock
+            measurement["validate_optimizer_output"] = original_validate
+        self.assertEqual(samples, [5, 5])
+        self.assertEqual(events, ["clock", "fit", "clock", "validate"] * 3)
+
     def test_cold_timing_and_restoration_reject_incomplete_acknowledgement(self):
         case = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
         case = {**case, "measuredIterations": 1}
@@ -588,6 +625,42 @@ RunSet.cmd = cmd
                     adapter["assert_uncertainty"](model, future, uncertainty_case, path)
             finally:
                 worker["ADAPTER_PATH"] = original
+
+    def test_fresh_restoration_emits_replay_rows_and_refuses_nonfinite_values(self):
+        case = next(case for case in adapter["load_cases"]() if case["id"] == "map-seasonal-breaks-irregular-medium")
+        dataset = adapter["load_dataset"](case)
+        training, future = adapter["prepare_input"](dataset)
+        model = adapter["fit_model"](training, case)
+        _, forecasts = adapter["forecast_projection"](model, future)
+        serialized = adapter["model_to_json"](model)
+        script = str(adapter["ADAPTER_PATH"])
+
+        with TemporaryDirectory() as directory:
+            case_path = Path(directory) / "case.json"
+            case_path.write_text(json.dumps(case))
+            command = [sys.executable, script, "--verify-restored", str(case_path)]
+            matching = subprocess.run(command, input=serialized, text=True, capture_output=True, timeout=15)
+            replay = adapter["read_worker_result"](matching, "Fresh-process restoration")
+            self.assertEqual(replay, adapter["forecast_evidence"](model, forecasts))
+
+            injection = f"""
+import runpy
+import sys
+from prophet import Prophet
+original = Prophet.predict
+def predict(self, *args, **kwargs):
+    frame = original(self, *args, **kwargs)
+    frame['yhat'] = float('nan')
+    return frame
+Prophet.predict = predict
+sys.path.insert(0, {str(Path(script).parent)!r})
+sys.argv = {command[1:]!r}
+runpy.run_path({script!r}, run_name='__main__')
+"""
+            malformed = subprocess.run([sys.executable, "-c", injection], input=serialized,
+                                       text=True, capture_output=True, timeout=15)
+            with self.assertRaisesRegex(adapter["WorkerFailure"], "Out of range float"):
+                adapter["read_worker_result"](malformed, "Fresh-process restoration")
 
     def test_coordinator_timeout_reaps_worker_descendants(self):
         runner = adapter["run_coordinator"]
@@ -625,8 +698,8 @@ RunSet.cmd = cmd
 
 
 class PythonDifferentialWorkerTest(unittest.TestCase):
-    def run_differential(self, directory, setup, timeout):
-        source = next(case for case in adapter["load_cases"]() if case["id"] == "map-explicit-break-small")
+    def run_differential(self, directory, setup, timeout, case_id="map-explicit-break-small"):
+        source = next(case for case in adapter["load_cases"]() if case["id"] == case_id)
         case = {**source, "dataset": adapter["load_dataset"](source)}
         (directory / "cases.json").write_text(json.dumps([case]), encoding="utf-8")
         script = BENCHMARK_ROOT / "tools" / "adapters" / "python-differential.py"
@@ -709,6 +782,66 @@ RunSet.cmd = cmd
                 outcome = self.run_differential(path, setup, timeout=10)
                 self.assertEqual(outcome["error"], "WorkerFailure")
                 self.assertEqual(outcome["stage"], "fit")
+
+    def test_prediction_allocation_and_output_failures_are_worker_failures(self):
+        for source in (
+            "raise MemoryError('allocation failed')",
+            "prediction = original(self, *args, **kwargs); prediction['yhat'] = float('nan'); return prediction",
+        ):
+            setup = f"""
+from prophet import Prophet
+original = Prophet.predict
+def predict(self, *args, **kwargs):
+    {source}
+Prophet.predict = predict
+"""
+            with self.subTest(source=source), TemporaryDirectory() as directory:
+                outcome = self.run_differential(Path(directory), setup, timeout=10)
+                self.assertEqual(outcome["error"], "WorkerFailure")
+                self.assertEqual(outcome["stage"], "predict")
+
+    def test_optimizer_validates_beta_delta_dimensions_and_positive_noise(self):
+        for parameter, expected in (
+            ("beta", "incorrect beta dimensions"),
+            ("delta", "incorrect delta dimensions"),
+            ("sigma_obs", "invalid optimizer parameters"),
+        ):
+            with self.subTest(parameter=parameter), TemporaryDirectory() as directory:
+                path = Path(directory)
+                script = path / "rewrite_optimizer.py"
+                script.write_text(r"""
+import subprocess
+import sys
+from pathlib import Path
+
+parameter, *command = sys.argv[1:]
+subprocess.run(command, check=True)
+csv = Path(next(arg[5:] for arg in command if arg.startswith('file=') and arg.endswith('.csv')))
+lines = csv.read_text().splitlines()
+data = [i for i, line in enumerate(lines) if line and not line.startswith('#')]
+header = lines[data[0]].split(',')
+column = next(i for i, name in enumerate(header) if name.split('.')[0] == parameter)
+for index in data:
+    values = lines[index].split(',')
+    if parameter != 'sigma_obs':
+        del values[column]
+    elif index != data[0]:
+        values[column] = '-0.01'
+    lines[index] = ','.join(values)
+csv.write_text('\n'.join(lines) + '\n')
+""", encoding="utf-8")
+                setup = f"""
+import sys
+from cmdstanpy.model import RunSet
+original = RunSet.cmd
+RunSet.cmd = lambda self, idx: [sys.executable, {str(script)!r}, {parameter!r}, *original(self, idx)]
+"""
+                outcome = self.run_differential(
+                    path, setup, timeout=15, case_id="map-seasonal-breaks-irregular-medium",
+                )
+                self.assertEqual(outcome["error"], "WorkerFailure")
+                self.assertEqual(outcome["stage"], "fit")
+                self.assertIn(expected, outcome["message"])
 
     def test_ready_after_absolute_deadline_is_a_timeout(self):
         setup = """

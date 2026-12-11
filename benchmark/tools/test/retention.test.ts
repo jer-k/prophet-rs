@@ -69,6 +69,72 @@ describe("explicit benchmark retention", () => {
     }
   });
 
+  it.each(["raw failure", "missing projection", "empty projection", "empty timings", "changed p90", "changed timestamps"])(
+    "rejects a recorded pass with %s",
+    async (variant) => {
+      const fixture = await makeRunFixture();
+      try {
+        const source = await fixture.writeRun("inconsistent-pass");
+        const path = resolve(source, variant.includes("timing") || variant.includes("p90")
+          ? "report.json"
+          : variant === "changed timestamps" ? "cases.json" : "python-prophet.json");
+        const artifact = JSON.parse(await readFile(path, "utf8"));
+        switch (variant) {
+          case "raw failure":
+            artifact.failures.push({
+              caseId: fixture.benchmarkCase.id,
+              implementation: "python-prophet",
+              run: 0,
+              stage: "runtime",
+              message: "Worker failed after correctness",
+            });
+            break;
+          case "missing projection":
+            artifact.correctness = [];
+            break;
+          case "empty projection":
+            artifact.correctness[0].forecasts = [];
+            break;
+          case "empty timings":
+            artifact.timings = [];
+            break;
+          case "changed p90":
+            artifact.timings[0].p90Nanoseconds += 1;
+            break;
+          case "changed timestamps":
+            artifact[0].datasetIdentity.predictionTimestamps[0] += 1;
+            break;
+        }
+        await writeFile(path, JSON.stringify(artifact));
+
+        await expect(Effect.runPromise(
+          retainRun(fixture.benchmarkRoot, "inconsistent-pass", "flat-growth"),
+        )).rejects.toThrow(/raw worker failure|worker protocol failure|timing summary/i);
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("preserves the recorded gate decision when the raw projections are structurally valid", async () => {
+    const fixture = await makeRunFixture();
+    try {
+      const source = await fixture.writeRun("recorded-gate");
+      const path = resolve(source, "python-prophet.json");
+      const artifact = JSON.parse(await readFile(path, "utf8"));
+      artifact.correctness[0].forecasts[0].value += 100;
+      await writeFile(path, JSON.stringify(artifact));
+
+      const destination = await Effect.runPromise(
+        retainRun(fixture.benchmarkRoot, "recorded-gate", "flat-growth"),
+      );
+      const recorded = await Effect.runPromise(loadStoredReport(destination));
+      expect(recorded.report.correctness[0]?.status).toBe("passed");
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects incomplete runs, changed input bytes and unsafe scopes", async () => {
     const fixture = await makeRunFixture();
 
