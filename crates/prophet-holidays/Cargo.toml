@@ -1,0 +1,19 @@
+[package]
+name = "prophet-holidays"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Offline country holiday calendars for prophet-core forecasts"
+keywords = ["forecasting", "prophet", "holidays"]
+license = "MIT"
+repository = "https://github.com/jer-k/effect-prophet"
+# The fixture tests use the workspace's shared Prophet reference data.
+exclude = ["tests/country_holidays.rs"]
+
+[dependencies]
+prophet-core = { path = "../prophet-core", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.151"
+
+[build-dependencies]
+serde_json = "1.0.151"
