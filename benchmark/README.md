@@ -317,6 +317,20 @@ difference can change the optimizer path on an ill-conditioned input.
 warning. The report and job summary record the platform and whether it was emulated. Benchmarks
 default to the host architecture.
 
+The default logistic case `logistic-reconcile-defaults-rate-changes` exhibits this sensitivity
+with 365 daily observations, weekly seasonality, and changing capacity. Across all 455 prediction
+rows, Python 1.4.0 on Linux amd64 differed from the retained Linux arm64 forecast by up to 0.04061
+(0.01694 over the 90 future rows), above the case's approximately 0.02947 all-row forecast
+tolerance. Native macOS arm64 Rust differed from the retained forecast by up to 0.15915 (0.02757
+over the future rows).
+
+Seven entries in the training Fourier matrix differed by one ULP between native macOS arm64
+Rust and Python Linux amd64. Supplying Rust's Fourier values to Python reproduced the native
+Rust forecasts within 1.6e-10 and increased CmdStan's fitted log density from 1687.74 to
+1690.87. In a separate Python Linux amd64 run, increasing only the last scaled target by one
+ULP moved the forecasts by up to 0.27850 (0.06280 over the future rows). This case can fail a
+forecast comparison when small numerical differences change the L-BFGS optimization path.
+
 ### Oracle sensitivity
 
 Some inputs make CmdStan itself unstable: changing one scaled target by one ulp can double its
