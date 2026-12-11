@@ -1,0 +1,147 @@
+{
+  "artifacts": [
+    {
+      "path": "linear-trend.json",
+      "sha256": "b94a74efedaf65aa5fa3e027292e9633463ed47f3c3c2ef76cd6c3f17026a958"
+    },
+    {
+      "path": "fourier.json",
+      "sha256": "4400d9e76cc36faaa38c4e938a6ae88174fa8eb9fa44a36bcb912e79d8935a3e"
+    },
+    {
+      "path": "piecewise-linear.json",
+      "sha256": "128c10a31a5128910874a2202a485941a323ff1668f0cb643afc3e3968b87ba3"
+    },
+    {
+      "path": "changepoint-resolution.json",
+      "sha256": "64e107ee0a358d079c0283cab450a488dcefb7c5f56e892c2a295ce1714b9a51"
+    },
+    {
+      "path": "evaluation-cutoffs.json",
+      "sha256": "f50d9e886d8c6305650e484a2d6cbe2800ec73acc8e077282105ae3d4ba984aa"
+    },
+    {
+      "path": "evaluation-metrics.json",
+      "sha256": "60bb8d4802ad3230dba328c3936f58ca36699ceba4bdaab3758ce878d6ababb0"
+    },
+    {
+      "path": "linear-map-fit.json",
+      "sha256": "d196d82071e1812c6695bf478ddda2f79d3c75bb9a4a18a2341a820b1f2caeef"
+    },
+    {
+      "path": "seasonality-resolution.json",
+      "sha256": "3e96a6c6514344472141f749a4319b4d7c509714ca9acb53f138d0153b773896"
+    },
+    {
+      "path": "conditional-seasonality.json",
+      "sha256": "8659dbda0950702376eda0ab0ab0559ddecec0b27b94079fada4953b1660cd2e"
+    },
+    {
+      "path": "conditional-map-fit.json",
+      "sha256": "cb07a6e6e6d73d7f23ddadc299bf3b33bd739e34cbe752c4700d789a0d0feeff"
+    },
+    {
+      "path": "target-scaling.json",
+      "sha256": "174a9d5b73222f1f9df781e80755af2f1d08f1f038bca7ecc5eabd0b1ba8909c"
+    },
+    {
+      "path": "regressor-standardization.json",
+      "sha256": "5a16dc9d3ce4d6d53263dc944c36ef4961e77d2c88b865ee3f00c00383f89b1d"
+    },
+    {
+      "path": "mixed-map.json",
+      "sha256": "6773439d5be0b8b6ff8a3e68d52fc8d61b53cfbd6a8b725df8eebf52c13b4ef2"
+    },
+    {
+      "path": "country-holidays.json",
+      "sha256": "90737eebdca4d63e8396aa46de3b292a2cf946d81c414596d352a0fd040a519d"
+    },
+    {
+      "path": "global-prior-scales.json",
+      "sha256": "71c30dc3e6eabede0e4f6b1dd1ee7c91520359c38cb32787a5d8200545ba722f"
+    },
+    {
+      "path": "regressor-models.json",
+      "sha256": "5e5855ad2507fe8ca13067f1d2115f7d642e6c0b29f378619498760b59df0702"
+    },
+    {
+      "path": "logistic-map.json",
+      "sha256": "b8710f7b996c0f92497518b146b3c5f245bbd2f39b964a423d3dd09ec8e92884"
+    },
+    {
+      "path": "map-uncertainty.json",
+      "sha256": "1b8eb6b3758f48592111ad0fffc9de144e833bf61c0b80b2430bfa7373c76b65"
+    },
+    {
+      "path": "stan-linear-optimizer.json",
+      "sha256": "49f53c3a23dc3b50a6d29bc5852193f235e56c0519a28f656384de2ed867d259"
+    },
+    {
+      "path": "stan-logistic-objective.json",
+      "sha256": "6970cca83bbd6bbc65bf11344066a17885b72a6522ddcce08aafd2500693e9dc"
+    },
+    {
+      "path": "logistic-prediction-state.json",
+      "sha256": "402a14f3fa77db727b31d8fcec214ba8d2b0efade74b1d03b49a4d6cbc0b8634"
+    },
+    {
+      "path": "stan-logistic-lbfgs.json",
+      "sha256": "062a407eb72c7d06e7a22300f2b617f0aefa87e4e72b2e6fdead22b6b1f8fcc9"
+    },
+    {
+      "path": "large-fourier-stan.json",
+      "sha256": "d80a6688f6319159cb77a69e79e39aecdd29048683ff5c63f428bbba19e837cb"
+    },
+    {
+      "path": "flat-low-order-stan.json",
+      "sha256": "4dcf3314799a53781fecc00b8071870dd3516c96e778bdec00af9af6531cf00c"
+    },
+    {
+      "path": "stan-differential-same-state.json",
+      "sha256": "562b3e2116c0ca360291722fb55ca893fd2a9c94047643a226aface14e694ce2"
+    },
+    {
+      "path": "warm-start.json",
+      "sha256": "a94e08f89a06eee86fe9842fa3d86713eb9a34df80a141ca2cad92a9c89970c1"
+    },
+    {
+      "path": "future-timestamps.json",
+      "sha256": "f093a29146b62b77a031909b5d61820a6185a9d21eb88394c7a46a49ad364356"
+    }
+  ],
+  "backendArtifacts": [
+    {
+      "name": "prophet/stan_model/prophet_model.bin",
+      "sha256": "4380a7b2a32d50a523a69a2ba387d36e701c5477d6f2b780845a3784b186d2c6",
+      "version": "1.4.0"
+    }
+  ],
+  "dependencyLockSha256": "a7f8d37d6e0bac80c9ee848255a16bbbd02764a5ba4023647f674b11a7e030ca",
+  "executionEnvironment": {
+    "baseImage": "python:3.12.11-slim-bookworm@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+    "platform": "linux/amd64",
+    "uvVersion": "0.8.15"
+  },
+  "generatorRevision": "0dbc7b1ccb4322e6b220857f50a3d67f43e7a28515d353dfb9bb8017e284bdb3",
+  "numericalEnvironment": [
+    {
+      "name": "cmdstanpy",
+      "version": "1.3.0"
+    },
+    {
+      "name": "numpy",
+      "version": "2.5.3"
+    },
+    {
+      "name": "pandas",
+      "version": "3.0.5"
+    },
+    {
+      "name": "prophet",
+      "version": "1.4.0"
+    }
+  ],
+  "prophetSourceCommit": "abf69a215604afcaa7ecb4359f592d13bf6dea9f",
+  "prophetVersion": "1.4.0",
+  "pythonVersion": "3.12.11"
+}
