@@ -122,11 +122,20 @@ impl From<PiecewiseMapError> for McmcError {
 /// Number of saved values in one draw.
 pub fn draw_width(trend: MixedTrendInput<'_>, feature_count: usize) -> Option<usize> {
   match trend {
-    MixedTrendInput::Linear { changepoints } => 3_usize
-      .checked_add(changepoints.len())?
-      .checked_add(feature_count),
+    MixedTrendInput::Linear { changepoints } => {
+      changing_trend_draw_width(changepoints.len(), feature_count)
+    }
     MixedTrendInput::Flat { .. } => 2_usize.checked_add(feature_count),
   }
+}
+
+pub(crate) fn changing_trend_draw_width(
+  changepoints: usize,
+  feature_count: usize,
+) -> Option<usize> {
+  3_usize
+    .checked_add(changepoints)?
+    .checked_add(feature_count)
 }
 
 /// Sample a linear or flat posterior with Prophet's density, initialization and CmdStan's

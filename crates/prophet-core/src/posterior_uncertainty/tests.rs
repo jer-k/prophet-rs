@@ -1,6 +1,8 @@
 use super::*;
 use crate::logistic_map::LogisticParameters;
-use crate::map_uncertainty::{SimulationRows, SimulationTrend, simulate_intervals, simulate_map};
+use crate::map_uncertainty::{
+  MAX_CELLS, SimulationRows, SimulationTrend, simulate_intervals, simulate_map,
+};
 use crate::target_scaling::{LogisticScaling, ScalingMode};
 
 const SCALING: TargetScaling = TargetScaling {
@@ -221,7 +223,7 @@ fn rejects_malformed_draws_rows_and_budgets() {
   ));
   assert!(matches!(
     simulate(draws, rows(&FEATURES), 0, false),
-    Err(SimulationError::ResourceLimit)
+    Err(SimulationError::InvalidOptions)
   ));
 
   let mut zero_noise = LINEAR_DRAW;
@@ -250,6 +252,14 @@ fn rejects_malformed_draws_rows_and_budgets() {
   assert_eq!(
     posterior_sample_count(MAX_CELLS / 10_000 + 1, 10_000, 1, true),
     Err(SimulationError::ResourceLimit)
+  );
+  assert_eq!(
+    posterior_sample_count(1, 1, 0, false),
+    Err(SimulationError::ResourceLimit)
+  );
+  assert_eq!(
+    posterior_sample_count(MAX_ROWS + 1, 0, 1, false),
+    Err(SimulationError::InvalidOptions)
   );
   assert_eq!(
     posterior_sample_count(MAX_ROWS + 1, 8, 1, false),

@@ -5,6 +5,7 @@ use super::{LogisticParameters, ProbabilityCache, evaluate, initialize_logistic}
 use crate::fourier::checked_element_count;
 use crate::map_objective::{
   MapObjectiveError, constrained_stationarity_residual, stan_log_density_constant,
+  stan_parameter_count, stan_sigma_index,
 };
 use crate::mixed_map::ComponentMode;
 use crate::stan::linear_optimizer::{
@@ -80,12 +81,9 @@ impl<'a> StanLogisticObjective<'a> {
     } else {
       changepoints
     };
-    let sigma_index = 2_usize
-      .checked_add(internal_points.len())
-      .ok_or(MapObjectiveError::SizeOverflow)?;
-    let parameter_count = sigma_index
-      .checked_add(1)
-      .and_then(|count| count.checked_add(priors.len().max(1)))
+    let sigma_index =
+      stan_sigma_index(changepoints.len()).ok_or(MapObjectiveError::SizeOverflow)?;
+    let parameter_count = stan_parameter_count(changepoints.len(), priors.len())
       .ok_or(MapObjectiveError::SizeOverflow)?;
     let initial = initialize_logistic(target, capacities, times)
       .map_err(|_| MapObjectiveError::NonFiniteResult)?;

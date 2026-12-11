@@ -183,15 +183,10 @@ pub(crate) fn optimize_newton_with_hessian(
 /// allocation failure into an error instead of an allocator trap. The released
 /// pages stay with the allocator for the Newton loop that follows.
 pub(crate) fn check_workspace(dimension: usize) -> Result<(), NewtonError> {
+  let elements = newton_workspace_elements(dimension)?;
   let exhausted = NewtonError::WorkspaceAllocation {
     parameters: dimension,
   };
-  let elements = dimension.checked_mul(dimension).ok_or(exhausted)?;
-
-  if newton_workspace_bytes(elements).is_none_or(|bytes| bytes > WASM_MEMORY_LIMIT_BYTES) {
-    return Err(exhausted);
-  }
-
   let mut reserved = Vec::with_capacity(NEWTON_WORKSPACE_MATRICES);
 
   for _ in 0..NEWTON_WORKSPACE_MATRICES {
@@ -201,6 +196,19 @@ pub(crate) fn check_workspace(dimension: usize) -> Result<(), NewtonError> {
   }
 
   Ok(())
+}
+
+pub(crate) fn newton_workspace_elements(dimension: usize) -> Result<usize, NewtonError> {
+  let exhausted = NewtonError::WorkspaceAllocation {
+    parameters: dimension,
+  };
+  let elements = dimension.checked_mul(dimension).ok_or(exhausted)?;
+
+  if newton_workspace_bytes(elements).is_none_or(|bytes| bytes > WASM_MEMORY_LIMIT_BYTES) {
+    return Err(exhausted);
+  }
+
+  Ok(elements)
 }
 
 fn newton_workspace_bytes(elements: usize) -> Option<u64> {

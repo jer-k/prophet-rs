@@ -35,8 +35,16 @@ fn holiday_window_offsets_have_distinct_columns() {
     ..Prophet::default()
   };
 
-  let features = config.resolve_features(timestamps.len(), &[]).unwrap();
-  let matrix = features.matrix::<Vec<f64>>(&timestamps, &[]).unwrap();
+  let features = config
+    .resolve_features(timestamps.len(), &[], |_| Ok(()))
+    .unwrap();
+  let matrix = features
+    .matrix::<Vec<f64>>(
+      &timestamps,
+      &[],
+      Error::Fit(PiecewiseMapError::SizeOverflow),
+    )
+    .unwrap();
   assert_eq!(
     matrix.values.as_slice(),
     &[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
@@ -52,8 +60,16 @@ fn holiday_activates_the_utc_day_before_the_epoch() {
     ..Prophet::default()
   };
 
-  let features = config.resolve_features(timestamps.len(), &[]).unwrap();
-  let matrix = features.matrix::<Vec<f64>>(&timestamps, &[]).unwrap();
+  let features = config
+    .resolve_features(timestamps.len(), &[], |_| Ok(()))
+    .unwrap();
+  let matrix = features
+    .matrix::<Vec<f64>>(
+      &timestamps,
+      &[],
+      Error::Fit(PiecewiseMapError::SizeOverflow),
+    )
+    .unwrap();
   assert_eq!(matrix.values.as_slice(), &[1.0, 1.0, 0.0]);
 }
 
@@ -78,7 +94,9 @@ fn regressor_without_a_prior_uses_the_holiday_prior() {
     ..Prophet::default()
   };
 
-  let features = config.resolve_features(2, &[vec![0.0, 1.0]]).unwrap();
+  let features = config
+    .resolve_features(2, &[vec![0.0, 1.0]], |_| Ok(()))
+    .unwrap();
   assert_eq!(features.regressors[0].prior_scale, 2.0);
 }
 
@@ -796,8 +814,12 @@ fn rejects_oversized_feature_matrices_before_building_them() {
   let rows = Rows::new(&dates);
 
   assert!(matches!(
-    fitted.features.matrix::<&[f64]>(&dates, &[]),
-    Err(FourierError::SizeLimitExceeded)
+    fitted.features.matrix::<&[f64]>(
+      &dates,
+      &[],
+      Error::Predict(PiecewiseMapPredictionError::SizeOverflow),
+    ),
+    Err(Error::Predict(PiecewiseMapPredictionError::SizeOverflow))
   ));
   assert_eq!(
     prophet.fit(&rows, &vec![1.0; row_count]).unwrap_err(),
@@ -1967,6 +1989,128 @@ fn rejects_holiday_windows_before_expanding_offsets() {
       Error::Fit(PiecewiseMapError::SizeOverflow)
     );
   }
+}
+
+#[test]
+fn bounds_holiday_columns_by_the_fit_workspace() {
+  let dates = days(0..2);
+  let prophet = Prophet {
+    yearly: BuiltIn::Order(2),
+    holidays: vec![Holiday {
+      upper_window: 11_579,
+      ..Holiday::new("event", vec![dates[0]])
+    }],
+    ..Prophet::default()
+  };
+
+  assert_eq!(
+    prophet.fit(&Rows::new(&dates), &[1.0, 2.0]).unwrap_err(),
+    Error::Fit(PiecewiseMapError::SizeOverflow)
+  );
+}
+
+#[test]
+fn shared_holiday_windows_fit_with_hundreds_of_dates() {
+  let dates = days(0..4);
+  let prophet = Prophet {
+    holidays: vec![
+      Holiday {
+        lower_window: -1,
+        ..Holiday::new("event", days(0..400))
+      },
+      Holiday {
+        upper_window: 1,
+        ..Holiday::new("event", days(2..402))
+      },
+    ],
+    ..Prophet::default()
+  };
+
+  let fitted = prophet
+    .fit(&Rows::new(&dates), &[2.0, 1.0, 2.0, 3.0])
+    .unwrap();
+  assert_eq!(fitted.features.holidays.len(), 3);
+  assert_eq!(fitted.layout.names, ["event"]);
+}
+
+#[test]
+fn identifies_the_regressor_that_overflows_in_prediction() {
+  let dates = days(0..4);
+  let prophet = Prophet {
+    yearly: BuiltIn::Off,
+    weekly: BuiltIn::Off,
+    daily: BuiltIn::Off,
+    regressors: vec![Regressor::new("price")],
+    ..Prophet::default()
+  };
+  let model = prophet
+    .fit(
+      &Rows::new(&dates).regressor("price", &[0.1, 0.11, 0.09, 0.105]),
+      &[1.0, 3.0, 2.0, 1.4],
+    )
+    .unwrap();
+
+  assert_eq!(
+    model
+      .predict(&Rows::new(&[4 * DAY_MS]).regressor("price", &[f64::MAX]))
+      .unwrap_err(),
+    Error::InvalidRegressor("price".to_owned())
+  );
+}
+
+#[test]
+fn checks_posterior_component_budget_before_predictive_simulation() {
+  let regressor_values = [0.0; 2];
+  let history = days(0..2);
+  let future = days(2..10_002);
+  let zeros = vec![0.0; future.len()];
+  let regressors: Vec<_> = (0..24)
+    .map(|index| Regressor::new(format!("regressor{index}")))
+    .collect();
+  let mut training = Rows::new(&history);
+  let mut forecast = Rows::new(&future);
+
+  for regressor in &regressors {
+    training = training.regressor(&regressor.name, &regressor_values);
+    forecast = forecast.regressor(&regressor.name, &zeros);
+  }
+
+  let mut model = Prophet {
+    growth: Growth::Flat,
+    regressors: regressors.clone(),
+    ..Prophet::default()
+  }
+  .fit(&training, &[1.0, 1.0])
+  .unwrap();
+  let mut draw = vec![0.0; 26];
+  draw[0] = 1.0;
+  draw[1] = 0.1;
+  model.posterior = Some(Posterior {
+    count: 2_000,
+    draws: draw.repeat(2_000),
+    diagnostics: None,
+  });
+  let options = IntervalOptions {
+    samples: 1,
+    ..IntervalOptions::default()
+  };
+  let resource_limit = Error::Intervals(SimulationError::ResourceLimit);
+
+  assert_eq!(
+    model
+      .predict_with_intervals(&forecast, options)
+      .unwrap_err(),
+    resource_limit
+  );
+
+  // Invalid draws would fail at the start of the predictive simulation.
+  model.posterior.as_mut().unwrap().draws.clear();
+  assert_eq!(
+    model
+      .predict_with_intervals(&forecast, options)
+      .unwrap_err(),
+    resource_limit
+  );
 }
 
 #[test]

@@ -9,8 +9,8 @@ use crate::additional_features::{
 use crate::logistic_map::{LogisticMapModel, LogisticParameters, prepare_logistic_fit};
 use crate::mixed_map::ComponentMode;
 use crate::mixed_mcmc::{
-  McmcDiagnostics, McmcError, McmcSettings, check_posterior_size, restore_features,
-  sample_posterior,
+  McmcDiagnostics, McmcError, McmcSettings, changing_trend_draw_width, check_posterior_size,
+  restore_features, sample_posterior,
 };
 use crate::piecewise_map::{MapFitSummary, MapTermination, map_objective_error};
 use crate::seasonality::SeasonalitySpec;
@@ -53,9 +53,7 @@ pub fn fit_logistic_mcmc(
   warm_start: Option<&WarmStart>,
 ) -> Result<LogisticMcmcModel, McmcError> {
   let changepoint_count = changepoints.len();
-  let width = 3_usize
-    .checked_add(changepoint_count)
-    .and_then(|width| width.checked_add(column_modes.len()))
+  let width = changing_trend_draw_width(changepoint_count, column_modes.len())
     .ok_or(McmcError::SamplingLimit)?;
 
   check_posterior_size(settings, width)?;

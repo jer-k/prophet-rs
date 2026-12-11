@@ -175,6 +175,28 @@ impl LinearOptimizerOptions {
   pub fn max_iterations(&self) -> usize {
     self.max_iterations
   }
+
+  fn choice_for_rows(&self, rows: usize) -> LinearOptimizerChoice {
+    match self.choice {
+      LinearOptimizerChoice::Automatic { .. } if rows < 100 => LinearOptimizerChoice::Newton,
+      choice => choice,
+    }
+  }
+
+  pub(crate) fn check_workspace_size(
+    &self,
+    rows: usize,
+    parameters: usize,
+  ) -> Result<(), StanOptimizerError> {
+    match self.choice_for_rows(rows) {
+      LinearOptimizerChoice::Newton => {
+        crate::stan::optimizer::newton_workspace_elements(parameters).map(|_| ())
+      }
+      LinearOptimizerChoice::Automatic { controls, .. }
+      | LinearOptimizerChoice::Lbfgs { controls, .. } => controls.check_workspace(parameters),
+    }
+  }
+
   /// Start every attempt, including a Newton fallback, from `warm_start`.
   #[must_use]
   pub fn with_warm_start(self, warm_start: WarmStart) -> Self {
@@ -421,14 +443,8 @@ pub fn optimize_map(
 ) -> Result<LinearOptimizationResult, LinearOptimizationError> {
   let (initial, initialization) = initial_state(objective, options.warm_start.as_ref());
 
-  let (controls, fallback) = match options.choice {
+  let (controls, fallback) = match options.choice_for_rows(objective.observation_count()) {
     LinearOptimizerChoice::Newton => {
-      return objective
-        .fit_newton_from(&initial, options.max_iterations)
-        .map(|fit| newton_result(fit, None, initialization))
-        .map_err(LinearOptimizationError::Optimizer);
-    }
-    LinearOptimizerChoice::Automatic { .. } if objective.observation_count() < 100 => {
       return objective
         .fit_newton_from(&initial, options.max_iterations)
         .map(|fit| newton_result(fit, None, initialization))

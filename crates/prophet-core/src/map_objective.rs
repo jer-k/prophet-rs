@@ -45,6 +45,16 @@ pub enum MapObjectiveError {
   SizeOverflow,
 }
 
+pub(crate) fn stan_sigma_index(changepoints: usize) -> Option<usize> {
+  2_usize.checked_add(changepoints.max(1))
+}
+
+pub(crate) fn stan_parameter_count(changepoints: usize, features: usize) -> Option<usize> {
+  stan_sigma_index(changepoints)?
+    .checked_add(1)?
+    .checked_add(features.max(1))
+}
+
 /// Parameter-independent terms shared by parsed linear and logistic Stan states.
 pub(crate) fn stan_log_density_constant(
   observation_count: usize,
@@ -366,12 +376,13 @@ impl<'a> StanLinearObjective<'a> {
   }
 
   fn sigma_index(&self) -> usize {
-    2 + self.effective_changepoint_count()
+    stan_sigma_index(self.changepoint_count).expect("validated changepoint count")
   }
 
   /// Number of unconstrained coordinates, including private dummy parameters.
   pub fn parameter_count(&self) -> usize {
-    self.sigma_index() + 1 + self.feature_priors.len().max(1)
+    stan_parameter_count(self.changepoint_count, self.feature_priors.len())
+      .expect("validated feature count")
   }
 
   /// Every retained observation contributes to selection, including tied dates.

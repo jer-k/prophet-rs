@@ -7,7 +7,7 @@
 
 use crate::logistic_map::{LogisticParameters, LogisticPredictionTrend, stable_sigmoid};
 use crate::map_uncertainty::{
-  MAX_CELLS, MAX_ROWS, PathProcess, PredictiveIntervals, PredictiveSamples, SampleOffsets,
+  MAX_ROWS, PathProcess, PathSampler, PredictiveIntervals, PredictiveSamples, SampleOffsets,
   SimulationError, SimulationOptions, checked_interval_budget, checked_interval_work,
   checked_sample_cells, draw_sample_paths, row_interval, zeroed,
 };
@@ -378,7 +378,7 @@ fn checked_total(
     .checked_mul(draws)
     .ok_or(SimulationError::ResourceLimit)?;
 
-  if total > MAX_POSTERIOR_SAMPLES {
+  if total == 0 || total > MAX_POSTERIOR_SAMPLES {
     return Err(SimulationError::ResourceLimit);
   }
 
@@ -470,16 +470,18 @@ pub fn simulate_posterior(
     return Err(SimulationError::InvalidModel);
   }
 
-  let mut paths = draw_sample_paths(
+  let sampler = PathSampler::new(
     PathProcess {
       rows: count,
       horizon,
       rate,
     },
-    options.seed,
+    options,
     total,
-    |sample| delta_scales.get(sample / per_draw).copied().unwrap_or(0.0),
   )?;
+  let mut paths = draw_sample_paths(sampler, total, |sample| {
+    delta_scales.get(sample / per_draw).copied().unwrap_or(0.0)
+  })?;
 
   let mut terms = RowTerms {
     trend: zeroed(draws.count)?,
@@ -608,6 +610,25 @@ pub struct ComponentColumns<'a> {
   pub counts: &'a [usize],
 }
 
+/// Validate the component interval scratch, work, and output sizes.
+pub(crate) fn checked_component_budget(
+  rows: usize,
+  draws: usize,
+  components: usize,
+) -> Result<(usize, usize), SimulationError> {
+  let series = components
+    .checked_add(2)
+    .ok_or(SimulationError::ResourceLimit)?;
+  let scratch = checked_sample_cells(series, draws)?;
+  checked_interval_work(rows, scratch)?;
+  let output_width = series
+    .checked_mul(2)
+    .ok_or(SimulationError::ResourceLimit)?;
+  let output = checked_sample_cells(rows, output_width)?;
+
+  Ok((scratch, output))
+}
+
 /// Per row, the `[lower, upper]` range over draws of the additive total, the multiplicative
 /// total, then each named component, as Python's `_lower` and `_upper` columns.
 ///
@@ -651,20 +672,13 @@ pub fn posterior_component_intervals(
     return Err(SimulationError::InvalidShape);
   }
 
-  let series = components.starts.len() + 2;
+  let (scratch, output) =
+    checked_component_budget(timestamps.len(), draws.count, components.starts.len())?;
   let width = (1.0 - interval_width) / 2.0;
-  let cells = series
-    .checked_mul(draws.count)
-    .filter(|&cells| cells <= MAX_CELLS)
-    .ok_or(SimulationError::ResourceLimit)?;
-  let mut buffer = zeroed(cells)?;
-  checked_interval_work(timestamps.len(), cells)?;
-  let output = series
-    .checked_mul(2)
-    .ok_or(SimulationError::ResourceLimit)?;
+  let mut buffer = zeroed(scratch)?;
   let mut values = Vec::new();
   values
-    .try_reserve_exact(checked_sample_cells(timestamps.len(), output)?)
+    .try_reserve_exact(output)
     .map_err(|_| SimulationError::ResourceLimit)?;
 
   for row in 0..timestamps.len() {

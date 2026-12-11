@@ -10,19 +10,21 @@ use crate::additional_features::{
   AdditionalFeatureLayoutView, FeatureMatrixView, SeasonalityMaskView, unconditional_masks,
 };
 use crate::calendar::DAY_MS;
-use crate::fourier::{FourierError, checked_element_count};
+use crate::fourier::{checked_element_count, coefficient_count};
 use crate::logistic_map::{
   LogisticMapModel, LogisticParameters, fit_logistic_map, predict_logistic_map,
 };
 pub use crate::map_objective::MapObjectiveError;
+use crate::map_objective::stan_parameter_count;
 pub use crate::map_uncertainty::SimulationError;
 use crate::map_uncertainty::{
   PredictiveIntervals, SimulationOptions, SimulationRows, SimulationTrend, TrendDamping,
-  simulate_intervals,
+  checked_interval_budget, simulate_intervals,
 };
 pub use crate::mixed_map::ComponentMode;
 use crate::mixed_map::{
-  MixedMapModel, MixedTrendInput, MixedTrendModel, fit_mixed_map, predict_mixed_map,
+  MixedMapModel, MixedTrendInput, MixedTrendModel, fit_mixed_map, is_constant_target,
+  parse_seasonalities, predict_mixed_map,
 };
 pub use crate::mixed_mcmc::{McmcDiagnostics, McmcError};
 use crate::pairwise_sum::pairwise_sum;
@@ -571,9 +573,6 @@ impl Prophet {
       })
       .collect::<Result<Vec<Vec<f64>>, Error>>()?;
 
-    let features = self.resolve_features(sorted.len(), &columns)?;
-    let layout = Layout::new(&seasonalities, &features)?;
-
     let timestamps = as_numbers(&sorted);
     let changepoints = match &self.changepoints {
       Changepoints::Automatic { count, range } => {
@@ -585,9 +584,15 @@ impl Prophet {
         as_numbers(&points)
       }
     };
-    let matrix = features
-      .matrix(&sorted, &columns)
-      .map_err(|_| Error::Fit(PiecewiseMapError::SizeOverflow))?;
+    let features = self.resolve_features(sorted.len(), &columns, |columns| {
+      self.check_holiday_fit_size(&seasonalities, &changepoints, &values, columns)
+    })?;
+    let layout = Layout::new(&seasonalities, &features)?;
+    let matrix = features.matrix(
+      &sorted,
+      &columns,
+      Error::Fit(PiecewiseMapError::SizeOverflow),
+    )?;
     let masks = layout.masks(rows, Some(&order))?;
     let sampling = self.sampling.map(|settings| posterior::Fit {
       settings,
@@ -797,8 +802,46 @@ impl Prophet {
     }
   }
 
+  fn check_holiday_fit_size(
+    &self,
+    seasonalities: &[ResolvedSeasonality],
+    changepoints: &[f64],
+    values: &[f64],
+    additional_columns: usize,
+  ) -> Result<(), Error> {
+    let too_large = || Error::Fit(PiecewiseMapError::SizeOverflow);
+    let specs: Vec<_> = seasonalities
+      .iter()
+      .map(|seasonality| seasonality.spec)
+      .collect();
+    let fourier = parse_seasonalities(&specs).map_err(Error::Fit)?;
+    let columns = coefficient_count(&fourier)
+      .ok()
+      .and_then(|count| count.checked_add(additional_columns))
+      .ok_or_else(too_large)?;
+    checked_element_count(values.len(), columns).map_err(|_| too_large())?;
+
+    if let Some(sampling) = self.sampling {
+      return sampling.check_fit_size(self.growth, changepoints, columns);
+    }
+
+    if self.growth != Growth::Logistic && is_constant_target(values) {
+      return Ok(());
+    }
+
+    let parameters = stan_parameter_count(changepoints.len(), columns).ok_or_else(too_large)?;
+    LinearOptimizerOptions::default()
+      .check_workspace_size(values.len(), parameters)
+      .map_err(|_| too_large())
+  }
+
   /// Holiday columns in Python's order, then regressors with their training statistics.
-  fn resolve_features(&self, row_count: usize, columns: &[Vec<f64>]) -> Result<Features, Error> {
+  fn resolve_features(
+    &self,
+    row_count: usize,
+    columns: &[Vec<f64>],
+    check_fit_size: impl FnOnce(usize) -> Result<(), Error>,
+  ) -> Result<Features, Error> {
     // Python sorts holiday columns by their `name_delim_+offset` strings.
     let mut holidays = BTreeMap::new();
     let mut holiday_windows: BTreeMap<&str, (f64, u64, u64)> = BTreeMap::new();
@@ -853,6 +896,9 @@ impl Prophet {
       .ok_or_else(too_large)?;
     checked_element_count(row_count, feature_columns).map_err(|_| too_large())?;
     checked_element_count(offset_dates, 1).map_err(|_| too_large())?;
+    if holiday_columns > 0 {
+      check_fit_size(feature_columns)?;
+    }
 
     for holiday in &self.holidays {
       let invalid = || Error::InvalidHoliday(holiday.name.clone());
@@ -1049,9 +1095,11 @@ impl Features {
     &self,
     timestamps: &[i64],
     columns: &[Column],
-  ) -> Result<Matrix, FourierError> {
+    size_error: Error,
+  ) -> Result<Matrix, Error> {
     let column_count = self.holidays.len() + self.regressors.len();
-    let element_count = checked_element_count(timestamps.len(), column_count)?;
+    let element_count =
+      checked_element_count(timestamps.len(), column_count).map_err(|_| size_error)?;
     let mut values = vec![0.0; element_count];
 
     for (index, holiday) in self.holidays.iter().enumerate() {
@@ -1064,8 +1112,12 @@ impl Features {
 
     for (index, (regressor, column)) in self.regressors.iter().zip(columns).enumerate() {
       for (row, value) in column.as_ref().iter().enumerate() {
-        values[row * column_count + self.holidays.len() + index] =
-          (value - regressor.mean) / regressor.deviation;
+        let standardized = (value - regressor.mean) / regressor.deviation;
+        if !standardized.is_finite() {
+          return Err(Error::InvalidRegressor(regressor.name.clone()));
+        }
+
+        values[row * column_count + self.holidays.len() + index] = standardized;
       }
     }
 
@@ -1507,10 +1559,11 @@ impl FittedProphet {
       .iter()
       .map(|regressor| rows.column(&regressor.name, None))
       .collect::<Result<Vec<_>, _>>()?;
-    let matrix = self
-      .features
-      .matrix(rows.timestamps, &columns)
-      .map_err(|_| Error::Predict(PiecewiseMapPredictionError::SizeOverflow))?;
+    let matrix = self.features.matrix(
+      rows.timestamps,
+      &columns,
+      Error::Predict(PiecewiseMapPredictionError::SizeOverflow),
+    )?;
     let masks = self.layout.masks(rows, None)?;
 
     Ok((matrix, masks))
@@ -1667,6 +1720,8 @@ impl FittedProphet {
     rows: &Rows<'_>,
     options: IntervalOptions,
   ) -> Result<(Forecast, Intervals), Error> {
+    checked_interval_budget(rows.timestamps.len(), options.samples).map_err(Error::Intervals)?;
+
     let timestamps = as_numbers(rows.timestamps);
     let options = SimulationOptions {
       seed: options.seed,

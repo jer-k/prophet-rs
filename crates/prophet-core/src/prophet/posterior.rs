@@ -1,13 +1,16 @@
-use super::{ComponentInterval, Error, Intervals, Layout, Model, Sampling};
+use super::{ComponentInterval, Error, Growth, Intervals, Layout, Model, Sampling};
 use crate::additional_features::{FeatureMatrixView, SeasonalityMaskView};
 use crate::logistic_mcmc::fit_logistic_mcmc;
 use crate::map_uncertainty::{SimulationError, SimulationOptions, SimulationTrend};
 use crate::mixed_map::{MixedTrendInput, make_combined_features, parse_seasonalities};
-use crate::mixed_mcmc::{McmcDiagnostics, McmcError, McmcSettings, fit_mixed_mcmc};
+use crate::mixed_mcmc::{
+  McmcDiagnostics, McmcError, McmcSettings, changing_trend_draw_width, check_posterior_size,
+  draw_width, fit_mixed_mcmc,
+};
 use crate::piecewise_map::PiecewiseMapError;
 use crate::posterior_uncertainty::{
   ComponentColumns, DrawCoefficients, PosteriorDraws, PosteriorRows, PosteriorSimulation,
-  PosteriorTrend, posterior_component_intervals, simulate_posterior,
+  PosteriorTrend, checked_component_budget, posterior_component_intervals, simulate_posterior,
 };
 use crate::stan::nuts::NutsError;
 use crate::target_scaling::ScalingMode;
@@ -23,18 +26,35 @@ pub(super) struct Fit<'a> {
   pub scaling: ScalingMode,
 }
 
-impl Fit<'_> {
-  fn sampler_settings(&self) -> McmcSettings {
-    let draws = self.settings.samples / 2;
+impl Sampling {
+  fn sampler_settings(self) -> McmcSettings {
+    let draws = self.samples / 2;
 
     McmcSettings {
-      chains: self.settings.chains,
-      warmup: self.settings.warmup.unwrap_or(draws),
+      chains: self.chains,
+      warmup: self.warmup.unwrap_or(draws),
       draws,
-      seed: self.settings.seed,
+      seed: self.seed,
     }
   }
 
+  pub(super) fn check_fit_size(
+    self,
+    growth: Growth,
+    changepoints: &[f64],
+    columns: usize,
+  ) -> Result<(), Error> {
+    let width = match growth {
+      Growth::Flat => draw_width(MixedTrendInput::Flat { changepoints }, columns),
+      Growth::Linear | Growth::Logistic => changing_trend_draw_width(changepoints.len(), columns),
+    }
+    .ok_or(McmcError::SamplingLimit)?;
+
+    check_posterior_size(self.sampler_settings(), width).map_err(Error::from)
+  }
+}
+
+impl Fit<'_> {
   pub(super) fn mixed(
     self,
     trend: MixedTrendInput<'_>,
@@ -50,7 +70,7 @@ impl Fit<'_> {
       &self.layout.modes,
       self.changepoint_prior_scale,
       self.scaling,
-      self.sampler_settings(),
+      self.settings.sampler_settings(),
       None,
     )
     .map_err(Error::from)?;
@@ -82,7 +102,7 @@ impl Fit<'_> {
       &self.layout.modes,
       self.changepoint_prior_scale,
       self.scaling,
-      self.sampler_settings(),
+      self.settings.sampler_settings(),
       None,
     )
     .map_err(Error::from)?;
@@ -113,6 +133,9 @@ impl Posterior {
     masks: SeasonalityMaskView<'_>,
     options: SimulationOptions,
   ) -> Result<Intervals, Error> {
+    checked_component_budget(timestamps.len(), self.count, layout.counts.len())
+      .map_err(Error::Intervals)?;
+
     let (trend, trend_width) = posterior_trend(trend);
     let fourier = parse_seasonalities(&layout.seasonalities).map_err(feature_error)?;
     let features =

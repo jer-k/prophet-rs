@@ -132,10 +132,13 @@ pub fn checked_interval_budget(rows: usize, samples: usize) -> Result<(), Simula
   checked_interval_work(rows, samples)
 }
 
-/// Interval output holds one row of draws at a time. Bound total simulation work separately.
+/// Bound the total simulation work.
 pub(crate) fn checked_interval_work(rows: usize, samples: usize) -> Result<(), SimulationError> {
+  if samples == 0 {
+    return Err(SimulationError::InvalidOptions);
+  }
+
   if rows > MAX_ROWS
-    || samples == 0
     || rows
       .checked_mul(samples)
       .is_none_or(|cells| cells > MAX_INTERVAL_CELLS)
@@ -427,19 +430,25 @@ pub(crate) struct SampleEvents<'a> {
 
 impl SampleEvents<'_> {
   pub(crate) fn shift(self, sample: usize, time: f64) -> f64 {
-    if time <= 1.0 {
-      return 0.0;
-    }
-
     let events = &self.events[self.offsets[sample]..self.offsets[sample + 1]];
-    if self.cumulative {
-      let active = events.partition_point(|event| time > event.time);
-      events[..active]
-        .last()
-        .map_or(0.0, |event| event.shift + event.slope * (time - event.time))
-    } else {
-      future_shift(time, events)
-    }
+
+    path_shift(time, events, self.cumulative)
+  }
+}
+
+fn path_shift(time: f64, events: &[PathEvent], cumulative: bool) -> f64 {
+  if time <= 1.0 {
+    return 0.0;
+  }
+
+  if cumulative {
+    let active = events.partition_point(|event| time > event.time);
+
+    events[..active]
+      .last()
+      .map_or(0.0, |event| event.shift + event.slope * (time - event.time))
+  } else {
+    future_shift(time, events)
   }
 }
 
@@ -466,38 +475,125 @@ pub(crate) struct PathProcess {
   pub(crate) rate: f64,
 }
 
-/// Draw every sample's changes in the original sample-major stream order.
-///
-/// Sample `s` draws its changes, then two uniforms per row of noise, before sample `s + 1`
-/// starts. Saving the stream at each noise start lets rows be emitted in any order with
-/// exactly the draws a sample-major loop would produce. `delta_scale` gives each sample's
-/// Laplace scale, which a posterior takes from that sample's draw.
-pub(crate) fn draw_sample_paths(
+/// The RNG and common work limits for a request, independent of how paths are stored.
+pub(crate) struct PathSampler {
   process: PathProcess,
-  seed: u32,
+  rng: SimulationRng,
+  expected: f64,
+  cumulative: bool,
+  remaining_events: usize,
+  remaining_steps: usize,
+}
+
+impl PathSampler {
+  pub(crate) fn new(
+    process: PathProcess,
+    options: SimulationOptions,
+    samples: usize,
+  ) -> Result<Self, SimulationError> {
+    let expected = if process.rate > 0.0 {
+      process.rate * process.horizon
+    } else {
+      0.0
+    };
+
+    if !expected.is_finite() || expected * samples as f64 > MAX_NEW_EVENTS as f64 {
+      return Err(SimulationError::ResourceLimit);
+    }
+
+    // Preserve the original addition order within the old interval limits.
+    let cumulative = process.rows > 10_000
+      || options.samples > 2_048
+      || process.horizon > 20.0
+      || expected > 256.0;
+
+    Ok(Self {
+      process,
+      rng: SimulationRng::new(options.seed),
+      expected,
+      cumulative,
+      remaining_events: MAX_NEW_EVENTS,
+      remaining_steps: MAX_POISSON_STEPS,
+    })
+  }
+
+  fn prefer_one_path(&self, samples: usize) -> bool {
+    // Keeping two draws per row costs less than holding every expected event.
+    samples > 1 && self.expected > self.process.rows as f64
+  }
+
+  fn draw(
+    &mut self,
+    events: &mut Vec<PathEvent>,
+    sample: usize,
+    delta_scale: impl FnOnce() -> f64,
+  ) -> Result<(), SimulationError> {
+    if self.process.rate <= 0.0 {
+      return Ok(());
+    }
+
+    let changes = self
+      .rng
+      .poisson(self.expected, &mut self.remaining_steps)
+      .map_err(|error| sampler_failure(error, sample))?;
+    self.remaining_events = self
+      .remaining_events
+      .checked_sub(changes)
+      .ok_or(SimulationError::ResourceLimit)?;
+    let start = events.len();
+
+    if start + changes > events.capacity() {
+      let capacity = (2 * events.capacity())
+        .min(MAX_NEW_EVENTS)
+        .max(start + changes);
+      events
+        .try_reserve_exact(capacity - start)
+        .map_err(|_| SimulationError::ResourceLimit)?;
+    }
+
+    for _ in 0..changes {
+      events.push(PathEvent {
+        time: 1.0 + self.process.horizon * self.rng.uniform(),
+        slope: 0.0,
+        shift: 0.0,
+      });
+    }
+    events[start..].sort_unstable_by(|left, right| left.time.total_cmp(&right.time));
+
+    let scale = delta_scale();
+    let mut prev = PathEvent {
+      time: 1.0,
+      slope: 0.0,
+      shift: 0.0,
+    };
+
+    for event in &mut events[start..] {
+      event.slope = self.rng.laplace(scale);
+
+      if self.cumulative {
+        event.shift = prev.shift + prev.slope * (event.time - prev.time);
+        event.slope += prev.slope;
+        prev = *event;
+      }
+    }
+
+    Ok(())
+  }
+}
+
+/// Draw each sample's changes, then save its RNG state before skipping its row noise.
+/// This lets both MAP and posterior simulations emit rows in order.
+pub(crate) fn draw_sample_paths(
+  mut sampler: PathSampler,
   samples: usize,
   delta_scale: impl Fn(usize) -> f64,
 ) -> Result<SamplePaths, SimulationError> {
-  let expected = if process.rate > 0.0 {
-    process.rate * process.horizon
-  } else {
-    0.0
-  };
-  if !expected.is_finite() || expected * samples as f64 > MAX_NEW_EVENTS as f64 {
-    return Err(SimulationError::ResourceLimit);
-  }
-
-  // Keep the original addition order through the previously supported rates.
-  // For longer paths, store the running slope and shift to avoid rescanning events.
-  let cumulative = expected > 256.0;
-  let mut rng = SimulationRng::new(seed);
   let mut events = Vec::new();
   let mut offsets = Vec::new();
   let mut noise = Vec::new();
-  let mut remaining_steps = MAX_POISSON_STEPS;
 
   events
-    .try_reserve_exact((expected * samples as f64) as usize)
+    .try_reserve_exact((sampler.expected * samples as f64) as usize)
     .map_err(|_| SimulationError::ResourceLimit)?;
   offsets
     .try_reserve_exact(samples + 1)
@@ -508,137 +604,104 @@ pub(crate) fn draw_sample_paths(
   offsets.push(0);
 
   for sample in 0..samples {
-    let start = events.len();
-
-    if process.rate > 0.0 {
-      let changes = rng
-        .poisson(expected, &mut remaining_steps)
-        .map_err(|error| sampler_failure(error, sample))?;
-
-      if changes > MAX_NEW_EVENTS - start {
-        return Err(SimulationError::ResourceLimit);
-      }
-      if start + changes > events.capacity() {
-        let capacity = (2 * events.capacity())
-          .min(MAX_NEW_EVENTS)
-          .max(start + changes);
-        events
-          .try_reserve_exact(capacity - start)
-          .map_err(|_| SimulationError::ResourceLimit)?;
-      }
-
-      for _ in 0..changes {
-        events.push(PathEvent {
-          time: 1.0 + process.horizon * rng.uniform(),
-          slope: 0.0,
-          shift: 0.0,
-        });
-      }
-      events[start..].sort_unstable_by(|left, right| left.time.total_cmp(&right.time));
-
-      let scale = delta_scale(sample);
-      let mut prev = PathEvent {
-        time: 1.0,
-        slope: 0.0,
-        shift: 0.0,
-      };
-
-      for event in &mut events[start..] {
-        let change = rng.laplace(scale);
-        event.slope = change;
-
-        if cumulative {
-          event.shift = prev.shift + prev.slope * (event.time - prev.time);
-          event.slope += prev.slope;
-          prev = *event;
-        }
-      }
-    }
+    sampler.draw(&mut events, sample, || delta_scale(sample))?;
 
     offsets.push(events.len());
-    noise.push(rng.clone());
-    rng.discard(2 * process.rows);
+    noise.push(sampler.rng.clone());
+    sampler.rng.discard(2 * sampler.process.rows);
   }
 
   Ok(SamplePaths {
     events,
     offsets,
     noise,
-    cumulative,
+    cumulative: sampler.cumulative,
   })
 }
 
-fn draw_paths(
-  prepared: &PreparedSimulation<'_>,
-  options: SimulationOptions,
-) -> Result<SamplePaths, SimulationError> {
-  draw_sample_paths(
-    PathProcess {
-      rows: prepared.rows.timestamps.len(),
-      horizon: prepared.horizon,
-      rate: prepared.rate,
-    },
-    options.seed,
-    options.samples,
-    |_| prepared.delta_scale,
-  )
+impl PreparedSimulation<'_> {
+  fn sampler(&self, options: SimulationOptions) -> Result<PathSampler, SimulationError> {
+    PathSampler::new(
+      PathProcess {
+        rows: self.rows.timestamps.len(),
+        horizon: self.horizon,
+        rate: self.rate,
+      },
+      options,
+      options.samples,
+    )
+  }
 }
 
-/// Fill one row's trend and observation draws for every sample, advancing each noise stream.
-fn draw_row(
-  prepared: &PreparedSimulation<'_>,
-  paths: &mut SamplePaths,
-  row: usize,
-  trend_draws: &mut [f64],
-  value_draws: &mut [f64],
-) -> Result<(), SimulationError> {
-  let rows = prepared.rows;
-  let timestamp = rows.timestamps[row];
-  let fixed = prepared.baseline[row];
+struct PreparedRow<'a> {
+  time: f64,
+  floor: f64,
+  offsets: Option<(&'a [f64], &'a [f64])>,
+}
 
-  let time = match prepared.model {
-    SimulationTrend::Linear { trend, .. } => (timestamp - trend.time_origin) / trend.time_scale,
-    SimulationTrend::Flat { .. } => 0.0,
-    SimulationTrend::Logistic {
-      time_origin,
-      time_scale,
-      ..
-    } => (timestamp - time_origin) / time_scale,
-  };
-  let floor = match prepared.model {
-    SimulationTrend::Logistic {
-      scaling, floors, ..
-    } => scaling
-      .row_floor(floors, row)
-      .map_err(|_| SimulationError::InvalidModel)?,
-    _ => 0.0,
-  };
+impl<'a> PreparedRow<'a> {
+  fn new(
+    prepared: &PreparedSimulation<'a>,
+    row: usize,
+    samples: usize,
+  ) -> Result<Self, SimulationError> {
+    let rows = prepared.rows;
+    let timestamp = rows.timestamps[row];
+    let time = match prepared.model {
+      SimulationTrend::Linear { trend, .. } => (timestamp - trend.time_origin) / trend.time_scale,
+      SimulationTrend::Flat { .. } => 0.0,
+      SimulationTrend::Logistic {
+        time_origin,
+        time_scale,
+        ..
+      } => (timestamp - time_origin) / time_scale,
+    };
+    let floor = match prepared.model {
+      SimulationTrend::Logistic {
+        scaling, floors, ..
+      } => scaling
+        .row_floor(floors, row)
+        .map_err(|_| SimulationError::InvalidModel)?,
+      _ => 0.0,
+    };
+    let offsets = rows.offsets.and_then(|offsets| {
+      let start = offsets.rows.binary_search(&row).ok()? * samples;
 
-  let samples = paths.noise.len();
-  let offsets = rows.offsets.and_then(|offsets| {
-    let start = offsets.rows.binary_search(&row).ok()? * samples;
+      Some((
+        &offsets.additive[start..start + samples],
+        &offsets.multiplicative[start..start + samples],
+      ))
+    });
 
-    Some((
-      &offsets.additive[start..start + samples],
-      &offsets.multiplicative[start..start + samples],
-    ))
-  });
+    Ok(Self {
+      time,
+      floor,
+      offsets,
+    })
+  }
 
-  let (events, noise) = paths.split();
-
-  for (sample, noise) in noise.iter_mut().enumerate() {
-    let shift = events.shift(sample, time);
+  #[inline(always)]
+  fn draw(
+    &self,
+    prepared: &PreparedSimulation<'a>,
+    row: usize,
+    sample: usize,
+    shift: f64,
+    noise: &mut SimulationRng,
+  ) -> Result<(f64, f64), SimulationError> {
+    let rows = prepared.rows;
+    let fixed = prepared.baseline[row];
     let trend = match prepared.model {
       SimulationTrend::Linear { scaling, .. } => fixed + scaling.scale * shift,
       SimulationTrend::Flat { .. } => fixed,
       SimulationTrend::Logistic { capacities, .. } => {
-        floor + (capacities[row] - floor) * stable_sigmoid(fixed + shift)
+        self.floor + (capacities[row] - self.floor) * stable_sigmoid(fixed + shift)
       }
     };
     let trend = rows
       .damping
       .map_or(trend, |damping| damping.apply(row, trend));
-    let (additive, multiplicative) = match offsets {
+    let (additive, multiplicative) = match self.offsets {
       Some((additive, multiplicative)) => (
         rows.additive[row] + additive[sample],
         rows.multiplicative[row] + multiplicative[sample],
@@ -650,6 +713,25 @@ fn draw_row(
     if !trend.is_finite() || !value.is_finite() {
       return Err(SimulationError::NonFiniteResult { row, sample });
     }
+
+    Ok((trend, value))
+  }
+}
+
+/// Fill one row's trend and observation draws for every sample, advancing each noise stream.
+fn draw_row(
+  prepared: &PreparedSimulation<'_>,
+  paths: &mut SamplePaths,
+  row: usize,
+  trend_draws: &mut [f64],
+  value_draws: &mut [f64],
+) -> Result<(), SimulationError> {
+  let row_input = PreparedRow::new(prepared, row, paths.noise.len())?;
+  let (events, noise) = paths.split();
+
+  for (sample, noise) in noise.iter_mut().enumerate() {
+    let shift = events.shift(sample, row_input.time);
+    let (trend, value) = row_input.draw(prepared, row, sample, shift, noise)?;
 
     trend_draws[sample] = trend;
     value_draws[sample] = value;
@@ -670,7 +752,9 @@ pub fn simulate_map(
   })?;
   let count = rows.timestamps.len();
   let cells = count * options.samples;
-  let mut paths = draw_paths(&prepared, options)?;
+  let mut paths = draw_sample_paths(prepared.sampler(options)?, options.samples, |_| {
+    prepared.delta_scale
+  })?;
   let mut trend_draws = zeroed(cells)?;
   let mut value_draws = zeroed(cells)?;
 
@@ -695,7 +779,65 @@ pub fn simulate_map(
 
 pub use simulate_map as simulate_linear_flat;
 
-/// Reduce the same draws as `simulate_map` to intervals while holding one row at a time.
+/// Keep only the current path when there are more events per sample than forecast rows.
+fn draw_one_path_at_a_time(
+  prepared: &PreparedSimulation<'_>,
+  mut sampler: PathSampler,
+  samples: usize,
+) -> Result<PredictiveSamples, SimulationError> {
+  let count = prepared.rows.timestamps.len();
+  let cells = checked_sample_cells(count, samples)?;
+  let mut trend_draws = zeroed(cells)?;
+  let mut value_draws = zeroed(cells)?;
+  let mut inputs = Vec::new();
+  inputs
+    .try_reserve_exact(count)
+    .map_err(|_| SimulationError::ResourceLimit)?;
+
+  for row in 0..count {
+    inputs.push(PreparedRow::new(prepared, row, samples)?);
+  }
+
+  let mut events = Vec::new();
+  let mut first_failure = None;
+
+  for sample in 0..samples {
+    events.clear();
+    sampler.draw(&mut events, sample, || prepared.delta_scale)?;
+
+    for (row, input) in inputs.iter().enumerate() {
+      let shift = path_shift(input.time, &events, sampler.cumulative);
+
+      match input.draw(prepared, row, sample, shift, &mut sampler.rng) {
+        Ok((trend, value)) => {
+          let index = row * samples + sample;
+          trend_draws[index] = trend;
+          value_draws[index] = value;
+        }
+        Err(error) => {
+          // Keep the same first failure as the row-major loop.
+          if first_failure.is_none_or(|(first_row, _)| row < first_row) {
+            first_failure = Some((row, error));
+          }
+        }
+      }
+    }
+  }
+
+  if let Some((_, error)) = first_failure {
+    return Err(error);
+  }
+
+  Ok(PredictiveSamples {
+    rows: count,
+    samples,
+    trend: trend_draws,
+    value: value_draws,
+  })
+}
+
+/// Reduce the same draws as `simulate_map` to intervals.
+/// Keep one row of draws at a time, or one path of changes for sparse forecasts.
 pub fn simulate_intervals(
   model: SimulationTrend<'_>,
   noise_scale: f64,
@@ -704,7 +846,14 @@ pub fn simulate_intervals(
 ) -> Result<PredictiveIntervals, SimulationError> {
   let prepared = prepare(model, noise_scale, rows, options, checked_interval_budget)?;
   let count = rows.timestamps.len();
-  let mut paths = draw_paths(&prepared, options)?;
+  let sampler = prepared.sampler(options)?;
+  if sampler.prefer_one_path(options.samples) {
+    let draws = draw_one_path_at_a_time(&prepared, sampler, options.samples)?;
+
+    return reduce_intervals(&draws, options.interval_width);
+  }
+
+  let mut paths = draw_sample_paths(sampler, options.samples, |_| prepared.delta_scale)?;
   let mut trend_draws = zeroed(options.samples)?;
   let mut value_draws = zeroed(options.samples)?;
   let mut values = Vec::new();
@@ -1068,6 +1217,7 @@ mod tests {
     model: SimulationTrend<'_>,
     input: SimulationRows<'_>,
     options: SimulationOptions,
+    cumulative: bool,
   ) -> (Vec<f64>, Vec<f64>) {
     let SimulationTrend::Linear { trend, scaling } = model else {
       unreachable!("reference covers linear trends")
@@ -1097,7 +1247,29 @@ mod tests {
 
       for row in 0..count {
         let time = (input.timestamps[row] - trend.time_origin) / trend.time_scale;
-        let draw = prepared.baseline[row] + scaling.scale * future_shift(time, &events);
+        let shift = if cumulative {
+          let (mut previous, mut slope, mut shift) = (1.0, 0.0, 0.0);
+          let mut active = events
+            .iter()
+            .take_while(|event| event.time < time)
+            .peekable();
+          let empty = active.peek().is_none();
+
+          for event in active {
+            shift += slope * (event.time - previous);
+            slope += event.slope;
+            previous = event.time;
+          }
+
+          if empty {
+            0.0
+          } else {
+            shift + slope * (time - previous)
+          }
+        } else {
+          future_shift(time, &events)
+        };
+        let draw = prepared.baseline[row] + scaling.scale * shift;
         let index = row * options.samples + sample;
         trend_draws[index] = draw;
         value_draws[index] =
@@ -1124,12 +1296,96 @@ mod tests {
     for seed in [0, 42, u32::MAX] {
       let options = SimulationOptions { seed, ..OPTIONS };
       let streamed = simulate_map(model, 0.2, input, options).unwrap();
-      let (trend_draws, value_draws) = sample_major(model, input, options);
+      let (trend_draws, value_draws) = sample_major(model, input, options, false);
 
       assert_eq!(streamed.trend, trend_draws, "seed {seed}");
       assert_eq!(streamed.value, value_draws, "seed {seed}");
       let future = &streamed.trend[3 * OPTIONS.samples..4 * OPTIONS.samples];
       assert!(future.iter().any(|draw| *draw != future[0]));
+    }
+  }
+
+  fn assert_same_bits(actual: &[f64], expected: &[f64]) {
+    assert!(
+      actual
+        .iter()
+        .map(|value| value.to_bits())
+        .eq(expected.iter().map(|value| value.to_bits()))
+    );
+  }
+
+  #[test]
+  fn one_path_intervals_preserve_draw_bits_across_the_storage_switch() {
+    let trend = linear(vec![0.5]);
+    let model = SimulationTrend::Linear {
+      trend: &trend,
+      scaling: SCALING,
+    };
+
+    for (horizon, samples, one_path) in [
+      (3.875, 11, false),
+      (4.0, 11, false),
+      (4.125, 11, true),
+      (4.125, 1, false),
+      (4.125, 2, true),
+      (270.0, 11, true),
+    ] {
+      let dates = [
+        0.0,
+        8.0,
+        (horizon + 1.0) * 10.0,
+        (horizon * 0.8 + 1.0) * 10.0,
+      ];
+      let input = rows(&dates, &[0.1, 0.2, 0.3, 0.4], &[0.0, 0.5, -0.5, 0.0]);
+      let options = SimulationOptions { samples, ..OPTIONS };
+      let prepared = prepare(model, 0.2, input, options, checked_interval_budget).unwrap();
+
+      assert_eq!(
+        prepared.sampler(options).unwrap().prefer_one_path(samples),
+        one_path
+      );
+
+      let intervals = simulate_intervals(model, 0.2, input, options).unwrap();
+      let draws = simulate_map(model, 0.2, input, options).unwrap();
+      let expected = reduce_intervals(&draws, options.interval_width).unwrap();
+      assert_same_bits(&intervals.values, &expected.values);
+    }
+  }
+
+  #[test]
+  fn path_arithmetic_changes_only_outside_legacy_interval_dimensions() {
+    for (count, samples, points, horizon, cumulative) in [
+      (10_000, 4, 1, 4.0, false),
+      (10_001, 4, 1, 4.0, true),
+      (4, 2_048, 1, 4.0, false),
+      (4, 2_049, 1, 4.0, true),
+      (4, 11, 1, 20.0, false),
+      (4, 11, 1, 20.125, true),
+      (4, 11, 16, 15.9375, false),
+      (4, 11, 16, 16.0, false),
+      (4, 11, 16, 16.0625, true),
+    ] {
+      let mut trend = linear(vec![0.5; points]);
+      trend.changepoint_timestamps = vec![0.5; points];
+      trend.time_scale = 1.0;
+      let model = SimulationTrend::Linear {
+        trend: &trend,
+        scaling: SCALING,
+      };
+      let mut dates = vec![1.0 + 0.8 * horizon; count];
+      dates[0] = 0.0;
+      dates[1] = 1.0 + horizon;
+      let zeros = vec![0.0; count];
+      let input = rows(&dates, &zeros, &zeros);
+      let options = SimulationOptions { samples, ..OPTIONS };
+      let prepared = prepare(model, 0.2, input, options, checked_interval_budget).unwrap();
+
+      assert_eq!(prepared.sampler(options).unwrap().cumulative, cumulative);
+
+      let actual = simulate_map(model, 0.2, input, options).unwrap();
+      let (trend, value) = sample_major(model, input, options, cumulative);
+      assert_same_bits(&actual.trend, &trend);
+      assert_same_bits(&actual.value, &value);
     }
   }
 
@@ -1404,6 +1660,10 @@ mod tests {
       checked_cells(MAX_CELLS / 10_000 + 1, 10_000),
       Err(SimulationError::ResourceLimit)
     );
+    assert_eq!(
+      checked_interval_budget(MAX_ROWS + 1, 0),
+      Err(SimulationError::InvalidOptions)
+    );
     assert_eq!(checked_interval_budget(500, 10_000), Ok(()));
     assert_eq!(checked_interval_budget(50_000, 10_000), Ok(()));
     assert_eq!(
@@ -1440,7 +1700,7 @@ mod tests {
           ..OPTIONS
         }
       ),
-      Err(SimulationError::ResourceLimit)
+      Err(SimulationError::InvalidOptions)
     ));
     assert!(matches!(
       simulate_linear_flat(

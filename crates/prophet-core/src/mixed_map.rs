@@ -119,6 +119,12 @@ pub(crate) enum MixedFitInput {
   Constant(MixedMapModel),
 }
 
+pub(crate) fn is_constant_target(values: &[f64]) -> bool {
+  values
+    .split_first()
+    .is_some_and(|(first, rest)| rest.iter().all(|value| value == first))
+}
+
 /// Validate and scale training rows, then build the design both fitting paths start from.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_mixed_fit(
@@ -178,7 +184,7 @@ pub(crate) fn prepare_mixed_fit(
   let feature_priors = feature_priors(seasonalities, additional_layout, seasonal_count)?;
   let first_value = values[0];
 
-  if values.iter().all(|value| *value == first_value) {
+  if is_constant_target(values) {
     let scaled_level = target_scaling
       .scale_value(first_value)
       .map_err(map_target_scaling_error)?;
