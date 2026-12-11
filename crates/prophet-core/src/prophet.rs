@@ -14,23 +14,27 @@ use crate::fourier::{FourierError, checked_element_count};
 use crate::logistic_map::{
   LogisticMapModel, LogisticParameters, fit_logistic_map, predict_logistic_map,
 };
+pub use crate::map_objective::MapObjectiveError;
+pub use crate::map_uncertainty::SimulationError;
 use crate::map_uncertainty::{
-  PredictiveIntervals, SimulationError, SimulationOptions, SimulationRows, SimulationTrend,
-  TrendDamping, simulate_intervals,
+  PredictiveIntervals, SimulationOptions, SimulationRows, SimulationTrend, TrendDamping,
+  simulate_intervals,
 };
 pub use crate::mixed_map::ComponentMode;
 use crate::mixed_map::{
   MixedMapModel, MixedTrendInput, MixedTrendModel, fit_mixed_map, predict_mixed_map,
 };
-pub use crate::mixed_mcmc::McmcDiagnostics;
-use crate::mixed_mcmc::McmcError;
+pub use crate::mixed_mcmc::{McmcDiagnostics, McmcError};
 use crate::pairwise_sum::pairwise_sum;
 use crate::piecewise_map::{
-  DEFAULT_CHANGEPOINT_COUNT, DEFAULT_CHANGEPOINT_RANGE, PiecewiseMapError,
-  PiecewiseMapPredictionError, resolve_automatic_changepoints,
+  DEFAULT_CHANGEPOINT_COUNT, DEFAULT_CHANGEPOINT_RANGE, resolve_automatic_changepoints,
 };
+pub use crate::piecewise_map::{PiecewiseMapError, PiecewiseMapPredictionError};
 use crate::seasonality::SeasonalitySpec;
+pub use crate::stan::linear_optimizer::LinearOptimizationError;
 use crate::stan::linear_optimizer::LinearOptimizerOptions;
+pub use crate::stan::nuts::NutsError;
+pub use crate::stan::optimizer::StanOptimizerError;
 pub use crate::target_scaling::ScalingMode;
 use crate::target_scaling::{
   LogisticFloorPolicy, LogisticScaling, TargetScaling, TargetScalingError, resolve_logistic_scaling,

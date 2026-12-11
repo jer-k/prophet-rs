@@ -10,7 +10,7 @@
 //! Modified: bounded pure Rust, real scalars, contiguous fused rank updates and
 //! column rotations. Pinned nalgebra normalization and reductions are reused.
 //! This Source Code Form is subject to the terms of the Mozilla Public License,
-//! v. 2.0. See third-party/eigen-license.txt or https://mozilla.org/MPL/2.0/.
+//! v. 2.0. See third-party/eigen-license.txt or <https://mozilla.org/MPL/2.0/>.
 
 use nalgebra::{DMatrix, DVector, DVectorView, linalg::householder};
 

@@ -9,7 +9,7 @@
 //! Jitse Niesen (2010), Benoit Jacob (2009).
 //! Modified: bounded pure Rust, real scalars, nalgebra tridiagonalization.
 //! This Source Code Form is subject to the terms of the Mozilla Public License,
-//! v. 2.0. See third-party/eigen-license.txt or https://mozilla.org/MPL/2.0/.
+//! v. 2.0. See third-party/eigen-license.txt or <https://mozilla.org/MPL/2.0/>.
 
 use nalgebra::{DMatrix, DVector, SymmetricTridiagonal};
 

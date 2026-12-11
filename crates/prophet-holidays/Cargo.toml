@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Offline country holiday calendars for prophet-core forecasts"
+readme = "README.md"
 keywords = ["forecasting", "prophet", "holidays"]
+categories = ["date-and-time"]
 license = "MIT"
-repository = "https://github.com/jer-k/effect-prophet"
+repository = "https://github.com/jer-k/prophet-rs"
 # The fixture tests use the workspace's shared Prophet reference data.
 exclude = ["tests/country_holidays.rs"]
 

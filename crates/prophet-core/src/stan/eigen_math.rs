@@ -6,7 +6,7 @@
 //! (C) 2009-2019 Gael Guennebaud.
 //! SPDX-License-Identifier: MPL-2.0
 //! This Source Code Form is subject to the terms of the Mozilla Public License,
-//! v. 2.0. See third-party/eigen-license.txt or https://mozilla.org/MPL/2.0/.
+//! v. 2.0. See third-party/eigen-license.txt or <https://mozilla.org/MPL/2.0/>.
 //! Modified: scalar Rust software lanes, unfused SSE2 arithmetic, no Eigen ABI.
 
 /// One lane of pexp_double, retained as a test-only counterexample. Fitting's

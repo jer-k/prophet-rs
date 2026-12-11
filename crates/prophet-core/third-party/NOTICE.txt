@@ -1,17 +1,18 @@
-Effect Prophet third-party notices
-==================================
+prophet-core third-party notices
+================================
 
-Effect Prophet is licensed under the MIT License; see LICENSE in the package
-root. It includes work adapted from the projects below, whose license terms
-are reproduced in this directory.
+The MIT License for prophet-core's original code is in LICENSE in the package
+root. The crate includes work adapted from the projects below, whose license
+terms are reproduced in this directory.
+The same author extracted this crate from https://github.com/jer-k/effect-prophet.
 
 Prophet
 -------
 Prophet 1.4.0, https://github.com/facebook/prophet/tree/v1.4.0.
 Copyright (c) Facebook, Inc. and its affiliates.
-The TypeScript library and the Rust crate reimplement Prophet's model and
-forecasting procedures, including the MAP objective from prophet.stan, so that
-results match Python Prophet. MIT terms are reproduced in prophet-license.txt.
+This crate reimplements Prophet's model and forecasting procedures in Rust,
+including the MAP objective from python/stan/prophet.stan.
+MIT terms are reproduced in prophet-license.txt.
 
 Stan optimizers and sampler
 ---------------------------
@@ -35,7 +36,7 @@ Symmetric spectral decomposition
 nalgebra 0.34.1, https://github.com/dimforge/nalgebra/tree/v0.34.1.
 Copyright the nalgebra authors, including Sebastien Crozet.
 Apache-2.0 terms are reproduced in apache-2.0-license.txt.
-The symmetric QR iteration in symmetric_eigen.rs is adapted from nalgebra's
+The symmetric QR iteration in src/symmetric_eigen.rs is adapted from nalgebra's
 symmetric_eigen.rs, simplified to f64. Its Householder tridiagonalization
 adapts linalg/{symmetric_tridiagonal,householder}.rs and geometry/reflection.rs,
 with contiguous lower-triangle updates and Q assembly. Normalization and dot
@@ -69,30 +70,6 @@ src/stan/eigen_math.rs adapts GenericPacketMathFunctions.h's double packet
 exponential to deterministic software lanes without an Eigen ABI or CPU SIMD
 requirement. src/symmetric_eigen.rs adapts the QR iteration and deflation from
 SelfAdjointEigenSolver.h and real rotations from Jacobi.h. Their modified
-source is available under MPL-2.0 in rust/prophet-core/src/ at
-https://github.com/jer-k/effect-prophet; the terms are reproduced in
+source is available under MPL-2.0 in crates/prophet-core/src/ at
+https://github.com/jer-k/prophet-rs. The terms are reproduced in
 eigen-license.txt. No full Eigen eigensolver parity is claimed.
-
-Rust dependencies
------------------
-The WebAssembly binary is compiled with the Rust standard library and the
-crates below. Each crate offers Apache-2.0, and each is used under it; the
-terms are reproduced in apache-2.0-license.txt.
-
-approx 0.5.1
-bytemuck 1.25.2
-cfg-if 1.0.4
-matrixmultiply 0.3.11
-nalgebra 0.34.1
-num-complex 0.4.6
-num-integer 0.1.47
-num-rational 0.4.2
-num-traits 0.2.19
-once_cell 1.21.4
-rawpointer 0.2.1
-safe_arch 0.7.4
-simba 0.9.1
-typenum 1.20.1
-wasm-bindgen 0.2.128
-wasm-bindgen-shared 0.2.128
-wide 0.7.33

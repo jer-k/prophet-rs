@@ -1,8 +1,4 @@
-//! Built-in country holidays from Python Prophet 1.4.0 and holidays 0.104.
-//!
-//! The offline snapshot covers 1995–2060 and has known gaps. For example, some
-//! countries start after 1995, and India's Hindu holidays cover only 2001–2035.
-//! The snapshot does not guarantee completeness.
+#![doc = include_str!("../README.md")]
 //!
 //! As in Python, a holiday affects forecasts only under a name seen in the history.
 //! Many lunar holidays are renamed once their dates are estimates, usually from
