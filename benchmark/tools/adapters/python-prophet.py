@@ -1401,6 +1401,7 @@ def run_coordinator() -> None:
                         "implementation": "python-prophet",
                         "run": run,
                         "stage": "timeout",
+                        "benchmarkStage": stage,
                         "message": f"Worker exceeded {benchmark_case['timeoutSeconds']} seconds",
                     }
                 )
@@ -1412,6 +1413,7 @@ def run_coordinator() -> None:
                         "implementation": "python-prophet",
                         "run": run,
                         "stage": "correctness" if stage == "correctness" else "runtime",
+                        "benchmarkStage": stage,
                         "message": (worker.stderr or worker.stdout or "Worker failed").strip()[:4000],
                     }
                 )
@@ -1432,6 +1434,7 @@ def run_coordinator() -> None:
                         "implementation": "python-prophet",
                         "run": run,
                         "stage": "runtime",
+                        "benchmarkStage": stage,
                         "message": str(error),
                     }
                 )

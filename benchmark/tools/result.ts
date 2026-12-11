@@ -348,6 +348,7 @@ export const BenchmarkFailureSchema = Schema.Struct({
   implementation: BenchmarkImplementationSchema,
   run: NonNegativeInteger,
   stage: Schema.Literals(["setup", "correctness", "timeout", "runtime"]),
+  benchmarkStage: Schema.optionalKey(Schema.Literals(["all", "correctness", "timing"])),
   message: NonEmptyString,
 });
 
@@ -444,6 +445,15 @@ export const caseTimingEvidence = (
   const { id, phases, independentRuns, measuredIterations, workload } = benchmarkCase;
   const comparison = timingComparison(benchmarkCase);
   const measurements: Array<BenchmarkMeasurement> = [];
+  const failure = [...rust.failures, ...python.failures].find(
+    (item) => item.caseId === id && item.benchmarkStage === "timing",
+  );
+
+  if (failure !== undefined) {
+    return {
+      error: `${failure.implementation} timing worker failed on run ${failure.run} (${failure.stage}): ${failure.message}`,
+    };
+  }
 
   for (const [implementation, result] of [["prophet-rs", rust], ["python-prophet", python]] as const) {
     if (result.implementation !== implementation) {

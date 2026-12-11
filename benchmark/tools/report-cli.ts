@@ -95,4 +95,9 @@ if (mode === "eligibility") {
     writeFile(resolve(runDirectory, "report.json"), `${JSON.stringify(report, null, 2)}\n`),
     writeFile(resolve(runDirectory, "report.md"), renderBenchmarkMarkdown(report)),
   ]);
+
+  if (report.failures.length > 0 || report.timingFailures.length > 0) {
+    process.stderr.write(`Benchmark failures recorded in ${resolve(runDirectory, "report.md")}\n`);
+    process.exitCode = 1;
+  }
 }

@@ -146,6 +146,8 @@ export interface BenchmarkReport {
   readonly purpose: string;
   readonly correctness: ReadonlyArray<CaseCorrectnessSummary>;
   readonly timings: ReadonlyArray<TimingSummary>;
+  /** Cases with accepted correctness evidence whose timing stage failed validation or execution. */
+  readonly timingFailures: ReadonlyArray<{ readonly caseId: string; readonly message: string }>;
   readonly stationarity: ReadonlyArray<{
     readonly caseId: string;
     readonly run: number;
@@ -861,7 +863,7 @@ const correctnessForCase = (
   evidenceIds: ReadonlySet<string>,
 ): CaseCorrectnessSummary => {
   const failures = [...rustResult.failures, ...pythonResult.failures].filter(
-    (failure) => failure.caseId === benchmarkCase.id,
+    (failure) => failure.caseId === benchmarkCase.id && failure.benchmarkStage !== "timing",
   );
 
   const mcmc = mcmcControls(benchmarkCase);
@@ -1420,6 +1422,7 @@ export const buildBenchmarkReport = (
   mode: "eligibility" | "final" = "final",
 ): BenchmarkReport => {
   const acceptedMeasurements: Array<BenchmarkMeasurement> = [];
+  const timingFailures: Array<BenchmarkReport["timingFailures"][number]> = [];
   const validated = cases.map((benchmarkCase) => ({
     benchmarkCase,
     rust: caseProjectionEvidence(benchmarkCase, rustResult),
@@ -1432,10 +1435,11 @@ export const buildBenchmarkReport = (
 
     const timing = caseTimingEvidence(benchmarkCase, rustResult, pythonResult);
     if ("error" in timing) {
-      return { ...summary, status: "failed", note: timing.error };
+      timingFailures.push({ caseId: benchmarkCase.id, message: timing.error });
+    } else {
+      acceptedMeasurements.push(...timing.measurements);
     }
 
-    acceptedMeasurements.push(...timing.measurements);
     return summary;
   });
 
@@ -1447,6 +1451,7 @@ export const buildBenchmarkReport = (
       "Descriptive public API timing and correctness evidence; this report presents absolute measurements without ranking implementations.",
     correctness,
     timings: summarizeMeasurements(acceptedMeasurements),
+    timingFailures,
     stationarity: validated.flatMap(({ benchmarkCase, rust: left, python: right }) => {
       const quality = benchmarkCase.optimizerQuality;
       if (quality === undefined || "error" in left || "error" in right) return [];
@@ -1723,6 +1728,19 @@ export const renderBenchmarkMarkdown = (report: BenchmarkReport): string => {
   for (const timing of report.timings) {
     lines.push(
       `| ${escapeTableCell(timing.caseId)} | ${timing.phase} | ${timing.implementation} | ${timing.sampleCount} | ${milliseconds(timing.medianNanoseconds)} | ${milliseconds(timing.p90Nanoseconds)} | ${milliseconds(timing.minimumNanoseconds)} | ${milliseconds(timing.maximumNanoseconds)} | ${timing.peakRssBytes === undefined ? "n/a" : (timing.peakRssBytes / 1_048_576).toFixed(1)} |`,
+    );
+  }
+
+  if (report.timingFailures.length > 0) {
+    lines.push(
+      "",
+      "## Timing failures",
+      "",
+      "| Case | Message |",
+      "| --- | --- |",
+      ...report.timingFailures.map(
+        ({ caseId, message }) => `| ${escapeTableCell(caseId)} | ${escapeTableCell(message)} |`,
+      ),
     );
   }
 

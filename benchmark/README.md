@@ -57,9 +57,10 @@ sequence, explicitly configured components in their requested modes, finite valu
 required fitted noise scale. Cases pass the adapter checks and the cross-language eligibility
 gate before timing. The final report requires one valid measurement per implementation, case, independent
 run and declared phase, with the declared sample count. Missing, duplicate or invalid timing
-evidence fails the case and suppresses all its timings. Incomplete infrastructure attempts stay
-local and cannot be retained as complete evidence. Forecast comparisons use the untimed
-correctness records.
+evidence or a timing worker failure suppresses all timings for the case. The final report keeps
+the oracle verdict and lists timing failures separately. Timing failures make the benchmark
+command exit with a failure status. Incomplete infrastructure attempts stay local and cannot be
+retained as complete evidence.
 
 ```text
 results/runs/<run-id>/

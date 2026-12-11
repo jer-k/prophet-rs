@@ -1,3 +1,9 @@
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 
@@ -705,13 +711,104 @@ describe("benchmark reporting", () => {
         "wrong implementation": [{ ...measurement, implementation: rust.implementation }],
       }[variant] ?? [];
       const report = buildBenchmarkReport(
-        manifest, cases, rust, { ...python, measurements }, new Set(["fixed-v1"]),
+        manifest,
+        cases,
+        rust,
+        { ...python, measurements },
+        new Set(["fixed-v1"]),
       );
 
-      expect(report.correctness[0]).toMatchObject({ status: "failed", note: expect.stringContaining("timing") });
+      expect(report.correctness[0]?.status).toBe("passed");
+      expect(report.timingFailures).toEqual([
+        { caseId: "fixed", message: expect.stringContaining("timing") },
+      ]);
       expect(report.timings).toEqual([]);
     },
   );
+
+  it("writes a passing oracle verdict and exits nonzero when a native timing worker fails", async () => {
+    const directory = await mkdtemp(resolve(tmpdir(), "prophet-report-"));
+    const manifest = {
+      ...manifestInput,
+      correctnessPlatform: { platform: "linux/amd64", emulated: true },
+    };
+    const failedTiming = {
+      caseId: "fixed",
+      implementation: "python-prophet",
+      run: 0,
+      stage: "runtime",
+      benchmarkStage: "timing",
+      message: "Worker exited with status 1",
+    };
+    const python = {
+      ...makeResultInput("python-prophet", 100),
+      measurements: [],
+      failures: [failedTiming],
+    };
+    const casesPath = resolve(directory, "cases.json");
+    const evidencePath = resolve(directory, "evidence.json");
+
+    try {
+      await Promise.all([
+        writeFile(resolve(directory, "manifest.json"), JSON.stringify(manifest)),
+        writeFile(
+          resolve(directory, "prophet-rs.json"),
+          JSON.stringify(makeResultInput("prophet-rs", 10)),
+        ),
+        writeFile(resolve(directory, "python-prophet.json"), JSON.stringify(python)),
+        writeFile(
+          casesPath,
+          JSON.stringify([{ ...caseInput, datasetIdentity: identityFor([forecast.timestamp]) }]),
+        ),
+        writeFile(
+          evidencePath,
+          JSON.stringify({
+            schemaVersion: 1,
+            evidence: [
+              { id: "fixed-v1", classification: "equivalent-equation", statement: "Test", checks: [] },
+            ],
+          }),
+        ),
+      ]);
+      const cli = spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL("../report-cli.ts", import.meta.url))],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            BENCHMARK_RUN_DIRECTORY: directory,
+            BENCHMARK_CASES_PATH: casesPath,
+            BENCHMARK_EVIDENCE_PATH: evidencePath,
+            BENCHMARK_REPORT_MODE: "final",
+          },
+        },
+      );
+
+      expect(cli.status, cli.stderr).toBe(1);
+      expect(cli.stderr).toContain("Benchmark failures recorded");
+      const report: unknown = JSON.parse(await readFile(resolve(directory, "report.json"), "utf8"));
+      expect(report).toMatchObject({
+        correctness: [
+          {
+            caseId: "fixed",
+            status: "passed",
+            note: expect.stringContaining("Verified equivalent behavior"),
+          },
+        ],
+        timings: [],
+        timingFailures: [
+          { caseId: "fixed", message: expect.stringContaining("timing worker failed") },
+        ],
+        failures: [failedTiming],
+      });
+      const markdown = await readFile(resolve(directory, "report.md"), "utf8");
+      expect(markdown).toContain("## Timing failures");
+      expect(markdown).toContain(failedTiming.message);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 
   it("rejects evaluation row counts that disagree with the claimed assessment rows", async () => {
     const evaluationCase = evaluationCases.find((item) => item.id === "evaluation-linear-point");

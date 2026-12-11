@@ -546,10 +546,14 @@ fn coordinate() -> Result<()> {
             WorkerError::Failed(message) if stage == "correctness" => ("correctness", message),
             WorkerError::Failed(message) => ("runtime", message),
           };
-          result["failures"].as_array_mut().ok_or("invalid failures list")?.push(json!({
-            "caseId": case.id, "implementation": IMPLEMENTATION, "run": run,
-            "stage": failure_stage, "message": if message.is_empty() { "Worker failed".into() } else { message },
-          }));
+          result["failures"]
+            .as_array_mut()
+            .ok_or("invalid failures list")?
+            .push(json!({
+              "caseId": case.id, "implementation": IMPLEMENTATION, "run": run,
+              "stage": failure_stage, "benchmarkStage": stage,
+              "message": if message.is_empty() { "Worker failed".into() } else { message },
+            }));
         }
       }
     }
