@@ -58,6 +58,7 @@ const FIXED_COLUMNS: usize = 4;
 /// Trend shape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Growth {
   Linear,
   Flat,
@@ -69,6 +70,7 @@ pub enum Growth {
 /// `On` and `Order` replace a custom seasonality of the same name, while `Auto` keeps it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BuiltIn {
   /// Prophet decides from the history's length and spacing.
   Auto,
@@ -82,6 +84,7 @@ pub enum BuiltIn {
 /// A custom repeating pattern. `None` takes the model's default.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Seasonality {
   pub name: String,
   pub period_days: f64,
@@ -92,9 +95,25 @@ pub struct Seasonality {
   pub condition: Option<String>,
 }
 
+impl Seasonality {
+  /// Create a seasonality using the model's default mode and prior scale.
+  #[must_use]
+  pub fn new(name: impl Into<String>, period_days: f64, fourier_order: usize) -> Self {
+    Self {
+      name: name.into(),
+      period_days,
+      fourier_order,
+      prior_scale: None,
+      mode: None,
+      condition: None,
+    }
+  }
+}
+
 /// A holiday or event, with any time on each of its days.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Holiday {
   pub name: String,
   pub dates: Vec<i64>,
@@ -121,6 +140,7 @@ impl Holiday {
 /// Whether a regressor is centered and scaled before fitting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Standardize {
   /// Standardize unless the values are constant or only zeros and ones.
   Auto,
@@ -132,6 +152,7 @@ pub enum Standardize {
 /// An extra numeric input. `None` takes the model's default.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Regressor {
   pub name: String,
   pub prior_scale: Option<f64>,
@@ -153,6 +174,7 @@ impl Regressor {
 /// Where the trend may bend.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Changepoints {
   /// Up to `count` points spread over the first `range` of the history.
   Automatic { count: usize, range: f64 },
@@ -463,8 +485,11 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Full Bayesian fitting settings, like Python Prophet's `mcmc_samples`.
+///
+/// A seed reproduces draws on the same target. Native and wasm32 can differ in the last bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Sampling {
   /// At least two. Each chain keeps `samples / 2` draws, rounded down.
   pub samples: usize,
@@ -491,10 +516,12 @@ impl Sampling {
 /// Model configuration, starting from Python Prophet's defaults.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Prophet {
   pub growth: Growth,
   /// Optional days for the future trend's distance from its last fitted value to halve.
-  /// This is an extension to Prophet, disabled by default.
+  /// This is an extension to Prophet, disabled by default. The logistic trend moves toward
+  /// the last fitted trend clamped to each prediction row's floor and capacity.
   pub trend_half_life_days: Option<f64>,
   /// Sample the posterior. `None` uses a MAP fit.
   pub sampling: Option<Sampling>,
@@ -545,6 +572,15 @@ impl Prophet {
   /// Fit the model to one value per row. Rows may be in any order.
   /// A NaN target marks a missing value and excludes its row from fitting.
   pub fn fit(&self, rows: &Rows<'_>, values: &[f64]) -> Result<FittedProphet, Error> {
+    self.fit_selected(rows, values, None)
+  }
+
+  pub(crate) fn fit_selected(
+    &self,
+    rows: &Rows<'_>,
+    values: &[f64],
+    order: Option<&[usize]>,
+  ) -> Result<FittedProphet, Error> {
     if self.sampling.is_some() && self.trend_half_life_days.is_some() {
       return Err(Error::SamplingWithTrendHalfLife);
     }
@@ -556,23 +592,19 @@ impl Prophet {
       return Err(Error::InvalidTrendHalfLife);
     }
 
-    let order = rows.training_order(values)?;
+    let training_order;
+    let order = if let Some(order) = order {
+      order
+    } else {
+      training_order = rows.training_order(values)?;
+      &training_order
+    };
 
     let sorted: Vec<i64> = order.iter().map(|&row| rows.timestamps[row]).collect();
     let seasonalities = self.resolve_seasonalities(&sorted);
     self.validate_names(&seasonalities)?;
 
     let values: Vec<f64> = order.iter().map(|&row| values[row]).collect();
-    let columns = self
-      .regressors
-      .iter()
-      .map(|regressor| {
-        let column = rows.column(&regressor.name, Some(&order))?;
-
-        Ok(order.iter().map(|&row| column[row]).collect())
-      })
-      .collect::<Result<Vec<Vec<f64>>, Error>>()?;
-
     let timestamps = as_numbers(&sorted);
     let changepoints = match &self.changepoints {
       Changepoints::Automatic { count, range } => {
@@ -584,16 +616,24 @@ impl Prophet {
         as_numbers(&points)
       }
     };
-    let features = self.resolve_features(sorted.len(), &columns, |columns| {
-      self.check_holiday_fit_size(&seasonalities, &changepoints, &values, columns)
+    let holidays = self.resolve_holidays(sorted.len(), |columns| {
+      self.check_fit_size(&seasonalities, &changepoints, &values, columns)
     })?;
+    let columns = self
+      .regressors
+      .iter()
+      .map(|regressor| {
+        let column = rows.column(&regressor.name, Some(order))?;
+
+        Ok(order.iter().map(|&row| column[row]).collect())
+      })
+      .collect::<Result<Vec<Vec<f64>>, Error>>()?;
+
+    let features = self.resolve_features(holidays, &columns)?;
     let layout = Layout::new(&seasonalities, &features)?;
-    let matrix = features.matrix(
-      &sorted,
-      &columns,
-      Error::Fit(PiecewiseMapError::SizeOverflow),
-    )?;
-    let masks = layout.masks(rows, Some(&order))?;
+    let overflow = Error::Fit(PiecewiseMapError::SizeOverflow);
+    let matrix = features.matrix(&sorted, &columns, overflow.clone())?;
+    let masks = layout.masks(rows, Some(order), overflow)?;
     let sampling = self.sampling.map(|settings| posterior::Fit {
       settings,
       timestamps: &timestamps,
@@ -607,7 +647,7 @@ impl Prophet {
 
     let (model, posterior) = match self.growth {
       Growth::Logistic => {
-        let bounds = rows.logistic_bounds(Some(&order))?;
+        let bounds = rows.logistic_bounds(Some(order))?;
         let sort_column = |column: &[f64]| order.iter().map(|&row| column[row]).collect::<Vec<_>>();
         let capacity = sort_column(bounds.capacity);
         let floor = bounds.floor.map(sort_column);
@@ -802,7 +842,7 @@ impl Prophet {
     }
   }
 
-  fn check_holiday_fit_size(
+  fn check_fit_size(
     &self,
     seasonalities: &[ResolvedSeasonality],
     changepoints: &[f64],
@@ -850,13 +890,12 @@ impl Prophet {
       .map_err(|_| too_large())
   }
 
-  /// Holiday columns in Python's order, then regressors with their training statistics.
-  fn resolve_features(
+  /// Holiday columns in Python's order, after checking the full fitting design.
+  fn resolve_holidays(
     &self,
     row_count: usize,
-    columns: &[Vec<f64>],
     check_fit_size: impl FnOnce(usize) -> Result<(), Error>,
-  ) -> Result<Features, Error> {
+  ) -> Result<Vec<HolidayColumn>, Error> {
     // Python sorts holiday columns by their `name_delim_+offset` strings.
     let mut holidays = BTreeMap::new();
     let mut holiday_windows: BTreeMap<&str, (f64, u64, u64)> = BTreeMap::new();
@@ -911,9 +950,7 @@ impl Prophet {
       .ok_or_else(too_large)?;
     checked_element_count(row_count, feature_columns).map_err(|_| too_large())?;
     checked_element_count(offset_dates, 1).map_err(|_| too_large())?;
-    if holiday_columns > 0 {
-      check_fit_size(feature_columns)?;
-    }
+    check_fit_size(feature_columns)?;
 
     for holiday in &self.holidays {
       let invalid = || Error::InvalidHoliday(holiday.name.clone());
@@ -943,6 +980,14 @@ impl Prophet {
       }
     }
 
+    Ok(holidays.into_values().collect())
+  }
+
+  fn resolve_features(
+    &self,
+    holidays: Vec<HolidayColumn>,
+    columns: &[Vec<f64>],
+  ) -> Result<Features, Error> {
     let regressors = self
       .regressors
       .iter()
@@ -961,7 +1006,7 @@ impl Prophet {
       .collect::<Result<_, Error>>()?;
 
     Ok(Features {
-      holidays: holidays.into_values().collect(),
+      holidays,
       regressors,
     })
   }
@@ -1257,11 +1302,15 @@ impl Layout {
   }
 
   /// Build a binary column for each seasonality in fit or prediction order.
-  fn masks(&self, rows: &Rows<'_>, order: Option<&[usize]>) -> Result<Masks, Error> {
+  fn masks(
+    &self,
+    rows: &Rows<'_>,
+    order: Option<&[usize]>,
+    overflow: Error,
+  ) -> Result<Masks, Error> {
     let row_count = order.map_or(rows.timestamps.len(), <[usize]>::len);
     let component_count = self.seasonalities.len();
-    let mut values = unconditional_masks(row_count, component_count)
-      .map_err(|_| Error::Fit(PiecewiseMapError::SizeOverflow))?;
+    let mut values = unconditional_masks(row_count, component_count).map_err(|_| overflow)?;
 
     for (component, name) in self.conditions.iter().enumerate() {
       let Some(name) = name else {
@@ -1473,8 +1522,11 @@ pub struct Component {
 }
 
 /// How uncertainty is simulated.
+///
+/// A seed reproduces draws on the same target. Native and wasm32 can differ in the last bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct IntervalOptions {
   /// Monte Carlo paths to request. The limit also depends on the row count and horizon.
   pub samples: usize,
@@ -1483,13 +1535,21 @@ pub struct IntervalOptions {
   pub seed: u32,
 }
 
+impl IntervalOptions {
+  /// Set the simulated path count, interval width and seed.
+  #[must_use]
+  pub const fn new(samples: usize, width: f64, seed: u32) -> Self {
+    Self {
+      samples,
+      width,
+      seed,
+    }
+  }
+}
+
 impl Default for IntervalOptions {
   fn default() -> Self {
-    Self {
-      samples: 1000,
-      width: 0.8,
-      seed: 0,
-    }
+    Self::new(1000, 0.8, 0)
   }
 }
 
@@ -1567,6 +1627,17 @@ impl FittedProphet {
     )
   }
 
+  pub(crate) fn check_prediction_size(&self, rows: usize) -> Result<(), Error> {
+    let columns = self
+      .layout
+      .modes
+      .len()
+      .max(FIXED_COLUMNS + self.layout.names.len());
+    checked_element_count(rows, columns)
+      .map(|_| ())
+      .map_err(|_| Error::Predict(PiecewiseMapPredictionError::SizeOverflow))
+  }
+
   fn prediction_features(&self, rows: &Rows<'_>) -> Result<(Matrix, Masks), Error> {
     let columns = self
       .features
@@ -1574,12 +1645,11 @@ impl FittedProphet {
       .iter()
       .map(|regressor| rows.column(&regressor.name, None))
       .collect::<Result<Vec<_>, _>>()?;
-    let matrix = self.features.matrix(
-      rows.timestamps,
-      &columns,
-      Error::Predict(PiecewiseMapPredictionError::SizeOverflow),
-    )?;
-    let masks = self.layout.masks(rows, None)?;
+    let overflow = Error::Predict(PiecewiseMapPredictionError::SizeOverflow);
+    let matrix = self
+      .features
+      .matrix(rows.timestamps, &columns, overflow.clone())?;
+    let masks = self.layout.masks(rows, None, overflow)?;
 
     Ok((matrix, masks))
   }
@@ -1680,7 +1750,22 @@ impl FittedProphet {
           continue;
         }
 
-        let trend = adjustment.apply(row, forecast.trend[row]);
+        let bounds = match trend {
+          SimulationTrend::Logistic {
+            scaling,
+            floors,
+            capacities,
+            ..
+          } => {
+            let floor = scaling
+              .row_floor(floors, row)
+              .map_err(|_| Error::Predict(PiecewiseMapPredictionError::InvalidConfiguration))?;
+
+            Some((floor, capacities[row]))
+          }
+          _ => None,
+        };
+        let trend = adjustment.apply(row, forecast.trend[row], bounds);
         let value = trend * (1.0 + forecast.multiplicative[row]) + forecast.additive[row];
 
         if !trend.is_finite() || !value.is_finite() {
@@ -1730,6 +1815,10 @@ impl FittedProphet {
   }
 
   /// Forecast each row with simulated uncertainty.
+  ///
+  /// Compare intervals with Python Prophet's `predict(vectorized=False)`. Both simulate
+  /// future Poisson changepoints in continuous time. Python's default vectorized method
+  /// simulates changes on the forecast grid and can give narrower intervals on sparse grids.
   pub fn predict_with_intervals(
     &self,
     rows: &Rows<'_>,

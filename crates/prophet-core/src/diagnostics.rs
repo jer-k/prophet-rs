@@ -16,6 +16,7 @@ const MAX_GENERATED_CUTOFFS: usize = 100_000;
 /// Settings for refitting and assessing the model at historical cutoffs.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct CrossValidation {
   pub horizon_ms: i64,
   /// Spacing for generated cutoffs. Defaults to half the horizon, rounded up to a millisecond.
@@ -219,6 +220,8 @@ fn generate_sorted_cutoffs(
 ///
 /// NaN targets are omitted. Within a fold, predictions are in timestamp order.
 /// Folds use the scaling in `options`, which defaults to `AbsMax` as in Python Prophet.
+/// Regressor standardization uses each fold's training rows. Python Prophet can retain
+/// the full model's statistics when a regressor is constant within a fold.
 ///
 /// ```
 /// use prophet_core::diagnostics::{CrossValidation, cross_validate};
@@ -227,7 +230,8 @@ fn generate_sorted_cutoffs(
 /// const DAY: i64 = 86_400_000;
 /// let timestamps: Vec<i64> = (0..10).map(|day| day * DAY).collect();
 /// let values: Vec<f64> = (0..10).map(|day| f64::from(30 + day + day % 3)).collect();
-/// let model = Prophet { changepoints: Changepoints::At(vec![]), ..Prophet::default() };
+/// let mut model = Prophet::default();
+/// model.changepoints = Changepoints::At(vec![]);
 /// let results = cross_validate(&model, &Rows::new(&timestamps), &values,
 ///   &CrossValidation::new(2 * DAY))?;
 /// assert_eq!(results.len(), 4);
@@ -262,11 +266,8 @@ pub fn cross_validate(
       points.retain(|&point| point < sorted[training - 1]);
     }
 
-    let train = &order[..training];
-    let train_rows = SelectedRows::new(&fold, rows, train).map_err(failure)?;
-    let train_values = select(values, train);
     let fitted = fold
-      .fit(&train_rows.view(), &train_values)
+      .fit_selected(rows, values, Some(&order[..training]))
       .map_err(failure)?;
 
     let assess = &order[training..assessment];
@@ -274,6 +275,9 @@ pub fn cross_validate(
       return Err(Error::EmptyAssessment(cutoff));
     }
 
+    fitted
+      .check_prediction_size(assess.len())
+      .map_err(failure)?;
     let assess_rows = SelectedRows::new(&fold, rows, assess).map_err(failure)?;
     let assess_rows = assess_rows.view();
     let (forecast, intervals) = if let Some(mut intervals) = options.intervals {

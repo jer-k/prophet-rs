@@ -35,9 +35,10 @@ fn holiday_window_offsets_have_distinct_columns() {
     ..Prophet::default()
   };
 
-  let features = config
-    .resolve_features(timestamps.len(), &[], |_| Ok(()))
+  let holidays = config
+    .resolve_holidays(timestamps.len(), |_| Ok(()))
     .unwrap();
+  let features = config.resolve_features(holidays, &[]).unwrap();
   let matrix = features
     .matrix::<Vec<f64>>(
       &timestamps,
@@ -60,9 +61,10 @@ fn holiday_activates_the_utc_day_before_the_epoch() {
     ..Prophet::default()
   };
 
-  let features = config
-    .resolve_features(timestamps.len(), &[], |_| Ok(()))
+  let holidays = config
+    .resolve_holidays(timestamps.len(), |_| Ok(()))
     .unwrap();
+  let features = config.resolve_features(holidays, &[]).unwrap();
   let matrix = features
     .matrix::<Vec<f64>>(
       &timestamps,
@@ -94,9 +96,7 @@ fn regressor_without_a_prior_uses_the_holiday_prior() {
     ..Prophet::default()
   };
 
-  let features = config
-    .resolve_features(2, &[vec![0.0, 1.0]], |_| Ok(()))
-    .unwrap();
+  let features = config.resolve_features(vec![], &[vec![0.0, 1.0]]).unwrap();
   assert_eq!(features.regressors[0].prior_scale, 2.0);
 }
 
@@ -134,7 +134,7 @@ fn unsorted_explicit_changepoints_fit_in_timestamp_order() {
 #[test]
 fn matches_python_linear_fits() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/linear-map-fit.json"
+    "../../tests/fixtures/prophet-1.4.0/linear-map-fit.json"
   ))
   .unwrap();
 
@@ -175,7 +175,7 @@ fn matches_python_linear_fits() {
 #[test]
 fn matches_python_logistic_fits() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/logistic-map.json"
+    "../../tests/fixtures/prophet-1.4.0/logistic-map.json"
   ))
   .unwrap();
 
@@ -242,7 +242,7 @@ fn matches_python_logistic_fits() {
 #[test]
 fn resolves_built_in_seasonalities_like_python() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/seasonality-resolution.json"
+    "../../tests/fixtures/prophet-1.4.0/seasonality-resolution.json"
   ))
   .unwrap();
   let setting = |value: &Value| match value {
@@ -310,7 +310,7 @@ fn resolves_built_in_seasonalities_like_python() {
 #[test]
 fn standardizes_regressors_exactly_like_pandas() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/regressor-standardization.json"
+    "../../tests/fixtures/prophet-1.4.0/regressor-standardization.json"
   ))
   .unwrap();
 
@@ -1223,7 +1223,7 @@ fn with_conditions<'a>(rows: Rows<'a>, conditions: &'a BTreeMap<String, Vec<bool
 #[test]
 fn conditional_predictions_match_fixed_coefficient_fixtures() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/conditional-seasonality.json"
+    "../../tests/fixtures/prophet-1.4.0/conditional-seasonality.json"
   ))
   .unwrap();
 
@@ -1277,7 +1277,7 @@ fn conditional_predictions_match_fixed_coefficient_fixtures() {
 #[test]
 fn fits_and_predicts_conditional_seasonalities_like_python() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/conditional-map-fit.json"
+    "../../tests/fixtures/prophet-1.4.0/conditional-map-fit.json"
   ))
   .unwrap();
 
@@ -2055,13 +2055,13 @@ fn holiday_fit_precheck_includes_the_full_trend_design() {
 
       values[0] = 5.0;
       assert_eq!(
-        prophet.check_holiday_fit_size(&[], &changepoints, &values, 25),
+        prophet.check_fit_size(&[], &changepoints, &values, 25),
         Err(Error::Fit(PiecewiseMapError::SizeOverflow))
       );
 
       values[0] = 4.0;
       assert_eq!(
-        prophet.check_holiday_fit_size(&[], &changepoints, &values, 25),
+        prophet.check_fit_size(&[], &changepoints, &values, 25),
         Ok(())
       );
     }
@@ -2205,4 +2205,195 @@ fn default_intervals_forecast_five_years_from_twenty_days() {
 
   assert_eq!(intervals.yhat_upper.len(), future.len());
   assert!(intervals.yhat_upper[1_824] > intervals.yhat_lower[1_824]);
+}
+
+#[test]
+fn regression_millisecond_offset_weekly_prediction() {
+  let timestamps = days(0..157)
+    .into_iter()
+    .map(|day| 1_700_000_000_133 + day)
+    .collect::<Vec<_>>();
+  let values = (0_i32..150)
+    .map(|i| {
+      10.0 + 0.33 * f64::from(i) - 0.4 * f64::from((i - 65).max(0)) + f64::from(13 * i % 19) / 7.0
+    })
+    .collect::<Vec<_>>();
+  let config = Prophet {
+    weekly: BuiltIn::On,
+    ..Prophet::default()
+  };
+
+  let fitted = config.fit(&Rows::new(&timestamps[..150]), &values).unwrap();
+  let forecast = fitted.predict(&Rows::new(&timestamps[150..])).unwrap();
+  let expected = [
+    26.863308545348573,
+    26.8329163044301,
+    26.679904385137238,
+    26.65572506005449,
+    26.579743553612182,
+    26.51937463449559,
+    26.465934367891677,
+  ];
+  for (&actual, expected) in forecast.yhat.iter().zip(expected) {
+    assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+  }
+}
+
+#[test]
+fn regression_flat_level_with_binary_regressors() {
+  let timestamps = days(0..8);
+  let a = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+  let b = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+  let values = [13.23, 28.23, 25.23, 23.23, 14.23, 12.23, 26.23, 24.23];
+  let config = Prophet {
+    growth: Growth::Flat,
+    changepoints: Changepoints::At(vec![]),
+    regressors: vec![
+      Regressor::new("a"),
+      Regressor {
+        mode: Some(ComponentMode::Multiplicative),
+        ..Regressor::new("b")
+      },
+    ],
+    ..Prophet::default()
+  };
+  let rows = Rows::new(&timestamps).regressor("a", &a).regressor("b", &b);
+  let fitted = config.fit(&rows, &values).unwrap();
+
+  let forecast = fitted.predict(&rows).unwrap();
+  assert!(
+    (forecast.yhat[0] - 15.8772854154).abs() < 1e-5,
+    "{}",
+    forecast.yhat[0]
+  );
+}
+
+#[test]
+fn regression_damped_logistic_trend_and_intervals_stay_within_row_bounds() {
+  let dates = days(0..60);
+  let values: Vec<_> = (0..60)
+    .map(|day| 100.0 / (1.0 + (2.0 - f64::from(day) / 14.0).exp()) + 0.05 * f64::from(day % 3))
+    .collect();
+  let config = Prophet {
+    growth: Growth::Logistic,
+    trend_half_life_days: Some(90.0),
+    changepoints: Changepoints::At(vec![]),
+    weekly: BuiltIn::Off,
+    ..Prophet::default()
+  };
+  let fitted = config
+    .fit(
+      &Rows::new(&dates).capacity(&[100.0; 60]).floor(&[0.0; 60]),
+      &values,
+    )
+    .unwrap();
+
+  let future = [149 * DAY_MS; 2];
+  let floors = [0.0, 150.0];
+  let capacities = [20.0, 200.0];
+  let rows = Rows::new(&future).capacity(&capacities).floor(&floors);
+  let (forecast, intervals) = fitted
+    .predict_with_intervals(&rows, IntervalOptions::default())
+    .unwrap();
+  assert_eq!(fitted.predict(&rows).unwrap(), forecast);
+  for row in 0..2 {
+    for values in [
+      &forecast.trend,
+      &intervals.trend_lower,
+      &intervals.trend_upper,
+    ] {
+      assert!(
+        (floors[row]..=capacities[row]).contains(&values[row]),
+        "row {row}: {}",
+        values[row]
+      );
+    }
+  }
+}
+
+#[test]
+fn regression_rejects_oversize_design_before_reading_regressors() {
+  let count = crate::fourier::MAX_DENSE_ELEMENTS / 256;
+  let dates: Vec<_> = (0..=count as i64).collect();
+  let mut values = vec![1.0; dates.len()];
+  values[0] = 2.0;
+  let config = Prophet {
+    changepoints: Changepoints::At(vec![]),
+    regressors: (0..256).map(|i| Regressor::new(format!("x{i}"))).collect(),
+    ..Prophet::default()
+  };
+  let expected = Error::Fit(PiecewiseMapError::SizeOverflow);
+  // First exceeds the regressor limit, then exceeds just the full design limit.
+  for size in [dates.len(), count] {
+    assert_eq!(
+      config
+        .fit(&Rows::new(&dates[..size]), &values[..size])
+        .unwrap_err(),
+      expected
+    );
+  }
+
+  let mut options = crate::diagnostics::CrossValidation::new(1);
+  options.cutoffs = Some(vec![dates[count - 1]]);
+  assert_eq!(
+    crate::diagnostics::cross_validate(&config, &Rows::new(&dates), &values, &options).unwrap_err(),
+    crate::diagnostics::Error::Fold {
+      cutoff: dates[count - 1],
+      source: expected
+    },
+  );
+}
+
+#[test]
+fn regression_prediction_reports_mask_overflow_as_prediction_error() {
+  let config = Prophet {
+    changepoints: Changepoints::At(vec![]),
+    seasonalities: (0..256)
+      .map(|i| Seasonality {
+        name: format!("s{i}"),
+        period_days: 7.0,
+        fourier_order: 1,
+        prior_scale: None,
+        mode: None,
+        condition: None,
+      })
+      .collect(),
+    ..Prophet::default()
+  };
+  let fitted = config.fit(&Rows::new(&[0, 1]), &[1.0, 1.0]).unwrap();
+  let dates = vec![0; crate::fourier::MAX_DENSE_ELEMENTS / 256 + 1];
+
+  assert_eq!(
+    fitted.predict(&Rows::new(&dates)),
+    Err(Error::Predict(PiecewiseMapPredictionError::SizeOverflow))
+  );
+}
+
+#[test]
+fn regression_rejects_constant_subnormal_target_when_noise_underflows() {
+  let values = [1e-316; 2];
+  let dates = [0, DAY_MS];
+  for growth in [Growth::Linear, Growth::Flat] {
+    let config = Prophet {
+      growth,
+      ..Prophet::default()
+    };
+
+    assert_eq!(
+      config.fit(&Rows::new(&dates), &values).unwrap_err(),
+      Error::Fit(PiecewiseMapError::NonRepresentableScaling)
+    );
+  }
+
+  assert_eq!(
+    crate::piecewise_map::fit_piecewise_map(
+      &as_numbers(&dates),
+      &values,
+      &[],
+      &[],
+      0.05,
+      LinearOptimizerOptions::default()
+    ),
+    Err(PiecewiseMapError::NonRepresentableScaling),
+  );
 }

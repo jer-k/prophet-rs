@@ -50,7 +50,7 @@ fn multiplicative_beta_adjoint_multiplies_feature_after_trend_and_score() {
 
 fn reference() -> serde_json::Value {
   serde_json::from_str(include_str!(
-    "../../../integration/fixtures/prophet-1.4.0/stan-logistic-objective.json"
+    "../tests/fixtures/prophet-1.4.0/stan-logistic-objective.json"
   ))
   .unwrap()
 }
@@ -83,7 +83,7 @@ fn evaluate_probe(case: &serde_json::Value, parameters: &[f64]) -> LogDensityEva
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn logistic_same_point_density_gradients_and_newton_curvature_match_stan() {
   let lbfgs: serde_json::Value = serde_json::from_str(include_str!(
-    "../../../integration/fixtures/prophet-1.4.0/stan-logistic-lbfgs.json"
+    "../tests/fixtures/prophet-1.4.0/stan-logistic-lbfgs.json"
   ))
   .unwrap();
 

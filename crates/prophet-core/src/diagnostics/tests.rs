@@ -20,7 +20,7 @@ fn unseasonal() -> Prophet {
 #[test]
 fn matches_all_python_cutoff_fixtures() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/evaluation-cutoffs.json"
+    "../../tests/fixtures/prophet-1.4.0/evaluation-cutoffs.json"
   ))
   .unwrap();
 
@@ -427,7 +427,7 @@ fn rejects_bad_explicit_cutoffs_and_identifies_failed_folds() {
 #[test]
 fn matches_python_metric_fixtures_bit_for_bit() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/evaluation-metrics.json"
+    "../../tests/fixtures/prophet-1.4.0/evaluation-metrics.json"
   ))
   .unwrap();
   let first_cutoff = epoch(&Value::from("2024-01-01T00:00:00.000Z"));
@@ -585,4 +585,80 @@ fn rejects_invalid_metrics_inputs() {
       .unwrap()
       .is_empty()
   );
+}
+
+#[test]
+fn regression_rolling_mse_cannot_be_negative() {
+  let rows = [1.0, 1.0, 1.1, 3.0]
+    .into_iter()
+    .enumerate()
+    .map(|(i, yhat)| CrossValidationRow {
+      cutoff: 0,
+      timestamp: i as i64 + 1,
+      actual: 1.0,
+      yhat,
+      interval: None,
+    })
+    .collect::<Vec<_>>();
+  let scores = performance_metrics(&rows, 0.5, HorizonUnit::Elapsed).unwrap();
+
+  assert_eq!(scores[0].horizon, 2);
+  assert_eq!(scores[0].mse, 0.0);
+  assert_eq!(scores[0].rmse, 0.0);
+}
+
+#[test]
+fn fits_regressor_standardization_from_each_folds_training_rows() {
+  let dates = days(14);
+  let regressor = [
+    5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 3.0, 7.0, 4.0, 6.0, 2.0, 8.0,
+  ];
+  let target: Vec<_> = (0..14)
+    .map(|day| 2.0 + f64::from(day % 3) + regressor[day as usize])
+    .collect();
+  let mut setting = Regressor::new("price");
+  setting.standardize = crate::prophet::Standardize::Always;
+  let mut model = unseasonal();
+  model.growth = Growth::Flat;
+  model.changepoints = Changepoints::At(vec![]);
+  model.regressors.push(setting);
+
+  let rows = Rows::new(&dates).regressor("price", &regressor);
+  let mut options = CrossValidation::new(2 * DAY_MS);
+  options.cutoffs = Some(vec![dates[7]]);
+  let result = cross_validate(&model, &rows, &target, &options).unwrap();
+
+  // The training column is constant, so the fold uses the identity transform.
+  model.regressors[0].standardize = crate::prophet::Standardize::Never;
+  let train = Rows::new(&dates[..8]).regressor("price", &regressor[..8]);
+  let future = Rows::new(&dates[8..10]).regressor("price", &regressor[8..10]);
+  let expected = model
+    .fit(&train, &target[..8])
+    .unwrap()
+    .predict(&future)
+    .unwrap();
+  assert_eq!(
+    result.iter().map(|row| row.yhat).collect::<Vec<_>>(),
+    expected.yhat
+  );
+  assert_ne!(result[0].yhat, result[1].yhat);
+}
+
+#[test]
+fn median_window_preserves_input_order_for_repeated_horizons() {
+  let mut rows =
+    [(1, 1.0), (2, 2.0), (1, 9.0), (2, 3.0)].map(|(horizon, yhat)| CrossValidationRow {
+      cutoff: 0,
+      timestamp: horizon,
+      actual: 1.0,
+      yhat,
+      interval: None,
+    });
+  let scores = performance_metrics(&rows, 0.75, HorizonUnit::Elapsed).unwrap();
+
+  assert_eq!((scores[0].horizon, scores[0].mdape), (2, 2.0));
+
+  rows.swap(0, 2);
+  let reordered = performance_metrics(&rows, 0.75, HorizonUnit::Elapsed).unwrap();
+  assert_eq!((reordered[0].horizon, reordered[0].mdape), (2, 1.0));
 }

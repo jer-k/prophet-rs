@@ -41,6 +41,7 @@ pub struct PerformanceMetrics {
 }
 
 /// Score historical forecasts, keeping input order among equal horizons.
+/// Python Prophet uses an unstable sort, so MDAPE can differ if the window splits a tied group.
 ///
 /// A negative window scores each row, zero scores each distinct horizon, and one
 /// scores all rows. Intermediate fractions set the minimum number of rows per
@@ -161,6 +162,8 @@ impl Score {
 
   fn at_horizon(self, horizon: i64, has_mape: bool, has_coverage: bool) -> PerformanceMetrics {
     let [mse, mae, mape, smape, coverage] = self.means;
+    // Subtracting neighboring group sums can make a zero mean slightly negative.
+    let mse = if mse < 0.0 { 0.0 } else { mse };
 
     PerformanceMetrics {
       horizon,

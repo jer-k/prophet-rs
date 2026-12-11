@@ -8,7 +8,7 @@ use crate::stan::optimizer::{NewtonTermination, optimize_newton};
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn low_noise_same_state_newton_steps_match_the_pinned_executable() {
   let fixture: serde_json::Value = serde_json::from_str(include_str!(
-    "../../../integration/fixtures/prophet-1.4.0/stan-logistic-objective.json"
+    "../tests/fixtures/prophet-1.4.0/stan-logistic-objective.json"
   ))
   .unwrap();
   let case = fixture["cases"]

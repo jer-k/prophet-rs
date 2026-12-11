@@ -7,7 +7,10 @@ use crate::fourier::{
 };
 use crate::map_objective::linear_design_columns;
 use crate::piecewise_linear::PiecewiseTrend;
-use crate::piecewise_map::{MapFitSummary, MapTermination, PiecewiseMapError};
+use crate::piecewise_map::{
+  CONSTANT_TARGET_NOISE_SCALE, MapFitSummary, MapTermination, PiecewiseMapError,
+  constant_target_noise_scale,
+};
 use crate::seasonality::SeasonalitySpec;
 use crate::stan::linear_optimizer::LinearOptimizerOptions;
 use crate::target_scaling::{
@@ -16,11 +19,11 @@ use crate::target_scaling::{
 
 const TREND_PRIOR_SCALE: f64 = 5.0;
 const NOISE_PRIOR_SCALE: f64 = 0.5;
-const CONSTANT_TARGET_NOISE_SCALE: f64 = 1e-9;
 
 /// Resolved mode for one numerical feature column.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ComponentMode {
   /// The coefficient contributes directly in scaled target units.
   Additive,
@@ -214,7 +217,7 @@ pub(crate) fn prepare_mixed_fit(
       coefficients: vec![0.0; seasonal_count],
       additional_coefficients: vec![0.0; additional_features.column_count],
       column_modes: column_modes.to_vec(),
-      noise_scale: value_scale * CONSTANT_TARGET_NOISE_SCALE,
+      noise_scale: constant_target_noise_scale(value_scale)?,
       summary: MapFitSummary {
         value_scale,
         observation_count: values.len(),
@@ -577,7 +580,7 @@ fn validate_common(
     });
   let seasonal_count = seasonal_count.ok_or(PiecewiseMapError::SizeOverflow)?;
 
-  if modes.len() != seasonal_count + additional.column_count {
+  if seasonal_count.checked_add(additional.column_count) != Some(modes.len()) {
     return Err(PiecewiseMapError::InvalidConfiguration);
   }
 
@@ -590,39 +593,38 @@ pub fn validate_component_modes(
   modes: &[ComponentMode],
   seasonal_count: usize,
 ) -> Result<(), PiecewiseMapError> {
-  let mut offset = 0;
+  let invalid = PiecewiseMapError::InvalidConfiguration;
+  let overflow = PiecewiseMapError::SizeOverflow;
+  let (seasonal, additional) = modes.split_at_checked(seasonal_count).ok_or(invalid)?;
+  layout
+    .validate(additional.len())
+    .map_err(map_additional_fit_error)?;
 
-  for seasonality in seasonalities {
-    let count = seasonality
-      .fourier_order
-      .checked_mul(2)
-      .ok_or(PiecewiseMapError::SizeOverflow)?;
-    let mode = modes
-      .get(offset)
-      .ok_or(PiecewiseMapError::InvalidConfiguration)?;
+  let uniform = |columns: &[ComponentMode], start: usize, count: usize| {
+    let end = start.checked_add(count).ok_or(overflow)?;
+    let (first, rest) = columns
+      .get(start..end)
+      .and_then(<[ComponentMode]>::split_first)
+      .ok_or(invalid)?;
 
-    if modes[offset..(offset + count)]
-      .iter()
-      .any(|value| value != mode)
-    {
-      return Err(PiecewiseMapError::InvalidConfiguration);
+    if rest.iter().any(|mode| mode != first) {
+      return Err(invalid);
     }
 
-    offset += count;
+    Ok(end)
+  };
+
+  let mut offset = 0;
+  for seasonality in seasonalities {
+    let count = seasonality.fourier_order.checked_mul(2).ok_or(overflow)?;
+    offset = uniform(seasonal, offset, count)?;
+  }
+  if offset != seasonal_count {
+    return Err(invalid);
   }
 
-  for (&component_offset, &count) in layout.component_offsets.iter().zip(layout.component_counts) {
-    let start = seasonal_count + component_offset;
-    let mode = modes
-      .get(start)
-      .ok_or(PiecewiseMapError::InvalidConfiguration)?;
-
-    if modes[start..(start + count)]
-      .iter()
-      .any(|value| value != mode)
-    {
-      return Err(PiecewiseMapError::InvalidConfiguration);
-    }
+  for (&start, &count) in layout.component_offsets.iter().zip(layout.component_counts) {
+    uniform(additional, start, count)?;
   }
 
   Ok(())
@@ -657,6 +659,13 @@ pub fn make_combined_features(
   masks: SeasonalityMaskView<'_>,
   additional: FeatureMatrixView<'_>,
 ) -> Result<Vec<f64>, PiecewiseMapError> {
+  additional
+    .validate_dimensions(timestamps.len())
+    .map_err(map_additional_fit_error)?;
+  if masks.row_count != timestamps.len() || masks.component_count != seasonalities.len() {
+    return Err(PiecewiseMapError::InvalidConfiguration);
+  }
+
   let seasonal_count = coefficient_count(seasonalities).map_err(map_fourier_fit_error)?;
   let feature_count = seasonal_count
     .checked_add(additional.column_count)
@@ -1212,4 +1221,44 @@ mod tests {
     assert!(constant > 0.0 && flat_level(&model) > 0.0);
     assert!((flat_level(&model) + 2.0 * constant - mean_off_promotion).abs() < 0.01);
   }
+}
+
+#[cfg(test)]
+#[test]
+fn regression_rejects_incomplete_feature_modes() {
+  let seasonality = SeasonalitySpec {
+    period_days: 7.0,
+    fourier_order: 1,
+    prior_scale: 10.0,
+  };
+  let layout = AdditionalFeatureLayoutView {
+    prior_scales: &[],
+    component_offsets: &[],
+    component_counts: &[],
+  };
+
+  assert_eq!(
+    validate_component_modes(&[seasonality], layout, &[ComponentMode::Additive], 2),
+    Err(PiecewiseMapError::InvalidConfiguration)
+  );
+}
+
+#[cfg(test)]
+#[test]
+fn regression_rejects_additional_matrix_without_storage() {
+  let masks = SeasonalityMaskView {
+    row_count: 1,
+    component_count: 0,
+    values: &[],
+  };
+  let additional = FeatureMatrixView {
+    row_count: 1,
+    column_count: 1,
+    values: &[],
+  };
+
+  assert_eq!(
+    make_combined_features(&[0.0], &[], masks, additional),
+    Err(PiecewiseMapError::InvalidConfiguration)
+  );
 }

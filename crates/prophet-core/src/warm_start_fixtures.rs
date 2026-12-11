@@ -234,7 +234,7 @@ fn optimizer_state(
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn warm_start_matches_python() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../integration/fixtures/prophet-1.4.0/warm-start.json"
+    "../tests/fixtures/prophet-1.4.0/warm-start.json"
   ))
   .unwrap();
   let tolerance = fixture["tolerances"]["parameterAbsolute"].as_f64().unwrap();

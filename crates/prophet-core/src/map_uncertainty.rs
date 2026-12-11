@@ -61,14 +61,19 @@ pub struct TrendDamping<'a> {
 }
 
 impl TrendDamping<'_> {
-  pub(crate) fn apply(self, row: usize, trend: f64) -> f64 {
+  pub(crate) fn apply(self, row: usize, trend: f64, bounds: Option<(f64, f64)>) -> f64 {
     let factor = self.decay[row];
 
     if factor == 1.0 {
       return trend;
     }
 
-    (trend - self.level) * factor + self.level
+    let level = bounds.map_or(self.level, |(floor, capacity)| {
+      self.level.clamp(floor, capacity)
+    });
+    let trend = (trend - level) * factor + level;
+
+    bounds.map_or(trend, |(floor, capacity)| trend.clamp(floor, capacity))
   }
 }
 
@@ -757,16 +762,19 @@ impl<'a> PreparedRow<'a> {
   ) -> Result<(f64, f64), SimulationError> {
     let rows = prepared.rows;
     let fixed = prepared.baseline[row];
-    let trend = match prepared.model {
-      SimulationTrend::Linear { scaling, .. } => fixed + scaling.scale * shift,
-      SimulationTrend::Flat { .. } => fixed,
+    let (trend, bounds) = match prepared.model {
+      SimulationTrend::Linear { scaling, .. } => (fixed + scaling.scale * shift, None),
+      SimulationTrend::Flat { .. } => (fixed, None),
       SimulationTrend::Logistic { capacities, .. } => {
-        self.floor + (capacities[row] - self.floor) * stable_sigmoid(fixed + shift)
+        let capacity = capacities[row];
+        let trend = self.floor + (capacity - self.floor) * stable_sigmoid(fixed + shift);
+
+        (trend, Some((self.floor, capacity)))
       }
     };
     let trend = rows
       .damping
-      .map_or(trend, |damping| damping.apply(row, trend));
+      .map_or(trend, |damping| damping.apply(row, trend, bounds));
     let (additive, multiplicative) = match self.offsets {
       Some((additive, multiplicative)) => (
         rows.additive[row] + additive[sample],

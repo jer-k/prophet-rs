@@ -6,7 +6,7 @@ use serde_json::Value;
 
 fn fixture() -> Value {
   serde_json::from_str(include_str!(
-    "../../../integration/fixtures/prophet-1.4.0/country-holidays.json"
+    "../../prophet-core/tests/fixtures/prophet-1.4.0/country-holidays.json"
   ))
   .unwrap()
 }
@@ -125,10 +125,8 @@ fn calendar_names_and_dates_match_python_features() {
       .map(epoch)
       .collect();
     let country = case["country"].as_str().unwrap();
-    let model = Prophet {
-      holidays: country_holidays(country, &history).unwrap(),
-      ..Prophet::default()
-    };
+    let mut model = Prophet::default();
+    model.holidays = country_holidays(country, &history).unwrap();
     assert_features(&model, case, country, &history, &prediction);
   }
 }
@@ -160,16 +158,14 @@ fn country_and_custom_holidays_match_python_forecasts() {
       holiday.prior_scale = Some(event["priorScale"].as_f64().unwrap());
       holidays.push(holiday);
     }
-    let model = Prophet {
-      growth,
-      changepoints: Changepoints::At(Vec::new()),
-      yearly: BuiltIn::Off,
-      weekly: BuiltIn::Off,
-      daily: BuiltIn::Off,
-      holidays,
-      holidays_mode: Some(mode),
-      ..Prophet::default()
-    };
+    let mut model = Prophet::default();
+    model.growth = growth;
+    model.changepoints = Changepoints::At(Vec::new());
+    model.yearly = BuiltIn::Off;
+    model.weekly = BuiltIn::Off;
+    model.daily = BuiltIn::Off;
+    model.holidays = holidays;
+    model.holidays_mode = Some(mode);
     assert_features(&model, case, country, &history, &prediction);
 
     let mut training = Rows::new(&history);

@@ -25,6 +25,34 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+## Model options
+
+Start with the default configuration and set the public fields you need.
+
+```rust
+use prophet_core::prophet::{BuiltIn, Prophet};
+
+let mut config = Prophet::default();
+config.weekly = BuiltIn::Off;
+```
+
+## Comparing with Python Prophet
+
+Compare simulated intervals with Python Prophet's `predict(vectorized=False)`. Both
+simulate future Poisson changepoints in continuous time. Python's default vectorized
+simulation places changes on the forecast grid and can give much narrower intervals
+when forecast dates are sparse.
+
+Cross-validation standardizes regressors using each fold's training rows. Python
+Prophet can retain the full model's statistics when a regressor is constant within a
+fold.
+
+Rolling metrics preserve input order among forecasts with equal horizons. Python
+Prophet uses an unstable sort, so MDAPE can differ when a window splits a tied group.
+
+With the same seed, posterior and interval draws are reproducible on the same target.
+Native and wasm32 draws can differ in the last bits.
+
 ## Saving fitted models
 
 Enable the optional `serde` feature to save and load a fitted model. With

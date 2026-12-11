@@ -49,6 +49,19 @@ pub enum AdditionalFeatureError {
 impl FeatureMatrixView<'_> {
   /// Validate dimensions and finite matrix values.
   pub fn validate(&self, expected_rows: usize) -> Result<(), AdditionalFeatureError> {
+    self.validate_dimensions(expected_rows)?;
+
+    if self.values.iter().any(|value| !value.is_finite()) {
+      return Err(AdditionalFeatureError::InvalidValue);
+    }
+
+    Ok(())
+  }
+
+  pub(crate) fn validate_dimensions(
+    &self,
+    expected_rows: usize,
+  ) -> Result<(), AdditionalFeatureError> {
     let expected = self
       .row_count
       .checked_mul(self.column_count)
@@ -60,10 +73,6 @@ impl FeatureMatrixView<'_> {
 
     if expected > MAX_DENSE_ELEMENTS {
       return Err(AdditionalFeatureError::SizeOverflow);
-    }
-
-    if self.values.iter().any(|value| !value.is_finite()) {
-      return Err(AdditionalFeatureError::InvalidValue);
     }
 
     Ok(())

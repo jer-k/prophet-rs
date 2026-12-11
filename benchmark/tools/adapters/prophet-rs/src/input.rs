@@ -211,11 +211,7 @@ pub struct Uncertainty {
 
 impl From<&Uncertainty> for IntervalOptions {
   fn from(controls: &Uncertainty) -> Self {
-    Self {
-      samples: controls.samples,
-      width: controls.interval_width,
-      seed: controls.seed,
-    }
+    Self::new(controls.samples, controls.interval_width, controls.seed)
   }
 }
 
@@ -403,11 +399,10 @@ impl Workload {
   pub fn options(&self, history: &[i64]) -> Result<Prophet> {
     let config = &self.configuration;
     let growth = config.growth.unwrap_or_default().into();
+    let mut model = Prophet::default();
+    model.growth = growth;
     if self.fit_request.as_deref() == Some("growth-only") {
-      return Ok(Prophet {
-        growth,
-        ..Prophet::default()
-      });
+      return Ok(model);
     }
 
     let changepoints = match &config.changepoints {
@@ -425,13 +420,14 @@ impl Workload {
     let seasonalities = config
       .seasonalities
       .iter()
-      .map(|setting| Seasonality {
-        name: setting.name.clone(),
-        period_days: setting.period_days,
-        fourier_order: setting.fourier_order,
-        prior_scale: setting.prior_scale,
-        mode: setting.mode.map(|mode| mode.0),
-        condition: setting.condition_name.clone(),
+      .map(|setting| {
+        let mut seasonality =
+          Seasonality::new(&setting.name, setting.period_days, setting.fourier_order);
+        seasonality.prior_scale = setting.prior_scale;
+        seasonality.mode = setting.mode.map(|mode| mode.0);
+        seasonality.condition = setting.condition_name.clone();
+
+        seasonality
       })
       .collect();
     let mut holidays = config
@@ -444,13 +440,12 @@ impl Workload {
           .ok_or("invalid date")?
           .and_utc()
           .timestamp_millis();
-        Ok(Holiday {
-          name: event.name.clone(),
-          dates: vec![timestamp],
-          lower_window: event.lower_window_days,
-          upper_window: event.upper_window_days,
-          prior_scale: event.prior_scale,
-        })
+        let mut holiday = Holiday::new(&event.name, [timestamp]);
+        holiday.lower_window = event.lower_window_days;
+        holiday.upper_window = event.upper_window_days;
+        holiday.prior_scale = event.prior_scale;
+
+        Ok(holiday)
       })
       .collect::<Result<Vec<_>>>()?;
     if let Some(country) = &config.country_holidays {
@@ -462,44 +457,46 @@ impl Workload {
     let regressors = config
       .regressors
       .iter()
-      .map(|setting| Regressor {
-        name: setting.name.clone(),
-        prior_scale: setting.prior_scale,
-        mode: setting.mode.map(|mode| mode.0),
-        standardize: setting.standardization,
+      .map(|setting| {
+        let mut regressor = Regressor::new(&setting.name);
+        regressor.prior_scale = setting.prior_scale;
+        regressor.mode = setting.mode.map(|mode| mode.0);
+        regressor.standardize = setting.standardization;
+
+        regressor
       })
       .collect();
 
-    Ok(Prophet {
-      growth,
-      changepoints,
-      changepoint_prior_scale: config.changepoint_prior_scale,
-      yearly: BuiltIn::Off,
-      weekly: BuiltIn::Off,
-      daily: BuiltIn::Off,
-      seasonalities,
-      seasonality_mode: config
-        .seasonality_mode
+    model.changepoints = changepoints;
+    model.changepoint_prior_scale = config.changepoint_prior_scale;
+    model.yearly = BuiltIn::Off;
+    model.weekly = BuiltIn::Off;
+    model.daily = BuiltIn::Off;
+    model.seasonalities = seasonalities;
+    model.seasonality_mode = config
+      .seasonality_mode
+      .map_or(ComponentMode::Additive, |mode| mode.0);
+    model.seasonality_prior_scale = config.seasonality_prior_scale.unwrap_or(10.0);
+    model.holidays = holidays;
+    model.holidays_mode = Some(
+      config
+        .holidays_mode
         .map_or(ComponentMode::Additive, |mode| mode.0),
-      seasonality_prior_scale: config.seasonality_prior_scale.unwrap_or(10.0),
-      holidays,
-      holidays_mode: Some(
-        config
-          .holidays_mode
-          .map_or(ComponentMode::Additive, |mode| mode.0),
-      ),
-      holidays_prior_scale: config.holidays_prior(),
-      regressors,
-      scaling: match config.scaling.unwrap_or_default() {
-        Scaling::Absmax => ScalingMode::AbsMax,
-        Scaling::Minmax => ScalingMode::MinMax,
-      },
-      sampling: self.mcmc.as_ref().map(|controls| Sampling {
-        chains: controls.chains.unwrap_or(4),
-        ..Sampling::new(controls.samples, controls.seed)
-      }),
-      ..Prophet::default()
-    })
+    );
+    model.holidays_prior_scale = config.holidays_prior();
+    model.regressors = regressors;
+    model.scaling = match config.scaling.unwrap_or_default() {
+      Scaling::Absmax => ScalingMode::AbsMax,
+      Scaling::Minmax => ScalingMode::MinMax,
+    };
+    model.sampling = self.mcmc.as_ref().map(|controls| {
+      let mut sampling = Sampling::new(controls.samples, controls.seed);
+      sampling.chains = controls.chains.unwrap_or(sampling.chains);
+
+      sampling
+    });
+
+    Ok(model)
   }
 
   pub fn evaluation(&self, intervals: bool) -> Result<CrossValidation> {
@@ -509,15 +506,13 @@ impl Workload {
       .iter()
       .map(|value| timestamp(value))
       .collect::<Result<_>>()?;
-    Ok(CrossValidation {
-      cutoffs: Some(cutoffs),
-      intervals: if intervals {
-        self.interval.as_ref().map(IntervalOptions::from)
-      } else {
-        None
-      },
-      ..CrossValidation::new(plan.horizon_ms)
-    })
+    let mut options = CrossValidation::new(plan.horizon_ms);
+    options.cutoffs = Some(cutoffs);
+    if intervals {
+      options.intervals = self.interval.as_ref().map(IntervalOptions::from);
+    }
+
+    Ok(options)
   }
 }
 

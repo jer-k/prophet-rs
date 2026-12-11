@@ -93,6 +93,7 @@ fn forecast_and_intervals_round_trip() {
           Growth::Linear => 30.0 + 55.0 * time,
           Growth::Flat => 55.0,
           Growth::Logistic => 10.0 + 110.0 / (1.0 + (-7.0 * (time - 0.4)).exp()),
+          _ => unreachable!("test only covers linear, flat and logistic growth"),
         };
         let weekly = (std::f64::consts::TAU * day as f64 / 7.0).sin();
         let noise = ((day * 37 % 11) as f64 - 5.0) * 0.5;
@@ -103,46 +104,40 @@ fn forecast_and_intervals_round_trip() {
 
     // Short chains leave ESS undefined. Longer chains also exercise finite diagnostics.
     for (half_life, draws) in [(None, 0), (Some(2.7), 0), (None, 6), (None, 16)] {
-      let config = Prophet {
-        growth,
-        trend_half_life_days: half_life,
-        scaling: ScalingMode::MinMax,
-        changepoints: Changepoints::At(vec![timestamps[9], timestamps[18]]),
-        yearly: BuiltIn::Off,
-        weekly: BuiltIn::On,
-        daily: BuiltIn::Off,
-        seasonalities: vec![Seasonality {
-          name: "weekly-open".to_owned(),
-          period_days: 7.0,
-          fourier_order: 1,
-          prior_scale: Some(2.0),
-          mode: Some(ComponentMode::Multiplicative),
-          condition: Some("open".to_owned()),
-        }],
-        holidays: vec![Holiday {
-          upper_window: 1,
-          ..Holiday::new("launch", [timestamps[12], timestamps[27], future[2]])
-        }],
-        regressors: vec![Regressor {
-          mode: Some(ComponentMode::Multiplicative),
-          ..Regressor::new("sales")
-        }],
-        sampling: (draws != 0).then(|| Sampling {
-          chains: 2,
-          warmup: Some(35),
-          ..Sampling::new(2 * draws, 3)
-        }),
-        ..Prophet::default()
-      };
+      let mut seasonal = Seasonality::new("weekly-open", 7.0, 1);
+      seasonal.prior_scale = Some(2.0);
+      seasonal.mode = Some(ComponentMode::Multiplicative);
+      seasonal.condition = Some("open".to_owned());
+
+      let mut holiday = Holiday::new("launch", [timestamps[12], timestamps[27], future[2]]);
+      holiday.upper_window = 1;
+
+      let mut regressor = Regressor::new("sales");
+      regressor.mode = Some(ComponentMode::Multiplicative);
+
+      let mut config = Prophet::default();
+      config.growth = growth;
+      config.trend_half_life_days = half_life;
+      config.scaling = ScalingMode::MinMax;
+      config.changepoints = Changepoints::At(vec![timestamps[9], timestamps[18]]);
+      config.yearly = BuiltIn::Off;
+      config.weekly = BuiltIn::On;
+      config.daily = BuiltIn::Off;
+      config.seasonalities = vec![seasonal];
+      config.holidays = vec![holiday];
+      config.regressors = vec![regressor];
+      config.sampling = (draws != 0).then(|| {
+        let mut sampling = Sampling::new(2 * draws, 3);
+        sampling.chains = 2;
+        sampling.warmup = Some(35);
+
+        sampling
+      });
       assert_data_round_trip(&config);
       let fitted = config.fit(&train, &values).unwrap();
       let saved = serde_json::to_vec(&fitted).unwrap();
       let loaded: FittedProphet = serde_json::from_slice(&saved).unwrap();
-      let options = IntervalOptions {
-        samples: 47,
-        width: 0.93,
-        seed: 5,
-      };
+      let options = IntervalOptions::new(47, 0.93, 5);
       assert_data_round_trip(&options);
 
       let (expected, expected_intervals) = fitted.predict_with_intervals(&rows, options).unwrap();
@@ -200,20 +195,15 @@ fn forecast_and_intervals_round_trip() {
 fn shortcut_draw_round_trips_without_diagnostics() {
   let dates = [0, DAY, 2 * DAY];
   let rows = Rows::new(&dates);
-  let fitted = Prophet {
-    sampling: Some(Sampling::new(2, 8)),
-    ..Prophet::default()
-  }
-  .fit(&rows, &[4.0; 3])
-  .unwrap();
+  let mut config = Prophet::default();
+  config.sampling = Some(Sampling::new(2, 8));
+  let fitted = config.fit(&rows, &[4.0; 3]).unwrap();
   let value = serde_json::to_value(&fitted).unwrap();
   assert_eq!(value["posterior"]["count"], 1);
 
   let loaded: FittedProphet = serde_json::from_value(value).unwrap();
-  let options = IntervalOptions {
-    samples: 19,
-    ..IntervalOptions::default()
-  };
+  let mut options = IntervalOptions::default();
+  options.samples = 19;
   assert!(loaded.diagnostics().is_none());
   assert_eq!(
     loaded.predict_with_intervals(&rows, options).unwrap(),
@@ -348,17 +338,15 @@ fn invalid_format_and_corrupt_state_return_errors() {
 fn corrupted_logistic_metadata_and_sampler_health_are_rejected() {
   let train_dates: Vec<_> = (0..20).map(|day| day * DAY).collect();
   let targets: Vec<_> = (0..20).map(|day| 2.0 + f64::from(day) / 3.0).collect();
-  let config = Prophet {
-    growth: Growth::Logistic,
-    changepoints: Changepoints::At(vec![train_dates[3], train_dates[6]]),
-    weekly: BuiltIn::Off,
-    sampling: Some(Sampling {
-      chains: 2,
-      warmup: Some(9),
-      ..Sampling::new(6, 5)
-    }),
-    ..Prophet::default()
-  };
+  let mut sampling = Sampling::new(6, 5);
+  sampling.chains = 2;
+  sampling.warmup = Some(9);
+
+  let mut config = Prophet::default();
+  config.growth = Growth::Logistic;
+  config.changepoints = Changepoints::At(vec![train_dates[3], train_dates[6]]);
+  config.weekly = BuiltIn::Off;
+  config.sampling = Some(sampling);
   let fitted = config
     .fit(&Rows::new(&train_dates).capacity(&[15.0; 20]), &targets)
     .unwrap();

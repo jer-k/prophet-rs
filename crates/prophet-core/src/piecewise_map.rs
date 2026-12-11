@@ -20,7 +20,16 @@ pub(crate) const DEFAULT_CHANGEPOINT_RANGE: f64 = 0.8;
 
 const TREND_PRIOR_SCALE: f64 = 5.0;
 const NOISE_PRIOR_SCALE: f64 = 0.5;
-const CONSTANT_TARGET_NOISE_SCALE: f64 = 1e-9;
+pub(crate) const CONSTANT_TARGET_NOISE_SCALE: f64 = 1e-9;
+
+pub(crate) fn constant_target_noise_scale(value_scale: f64) -> Result<f64, PiecewiseMapError> {
+  let noise_scale = value_scale * CONSTANT_TARGET_NOISE_SCALE;
+  if noise_scale <= 0.0 {
+    return Err(PiecewiseMapError::NonRepresentableScaling);
+  }
+
+  Ok(noise_scale)
+}
 
 /// Successful linear MAP termination category.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -405,7 +414,7 @@ pub fn fit_piecewise_map_with_features_and_scaling(
       seasonalities: seasonalities.to_vec(),
       coefficients: vec![0.0; seasonal_count],
       additional_coefficients: vec![0.0; additional_features.column_count],
-      noise_scale: value_scale * CONSTANT_TARGET_NOISE_SCALE,
+      noise_scale: constant_target_noise_scale(value_scale)?,
       summary: MapFitSummary {
         value_scale,
         observation_count: values.len(),

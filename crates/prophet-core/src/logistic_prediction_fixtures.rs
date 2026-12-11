@@ -15,7 +15,7 @@ use crate::target_scaling::{LogisticFloorPolicy, LogisticScaling};
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn fixed_public_logistic_states_match_python_finite_and_singular_rows() {
   let fixture: serde_json::Value = serde_json::from_str(include_str!(
-    "../../../integration/fixtures/prophet-1.4.0/logistic-prediction-state.json"
+    "../tests/fixtures/prophet-1.4.0/logistic-prediction-state.json"
   ))
   .unwrap();
   let tolerance = fixture["toleranceAbsolute"].as_f64().unwrap();

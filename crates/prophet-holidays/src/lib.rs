@@ -18,7 +18,9 @@
 //! let holidays = country_holidays("US", &history)?;
 //! let rows = Rows::new(&history);
 //! let values = [15.0, 10.0, 11.0];
-//! let model = Prophet { holidays, ..Prophet::default() }.fit(&rows, &values)?;
+//! let mut config = Prophet::default();
+//! config.holidays = holidays;
+//! let model = config.fit(&rows, &values)?;
 //! let forecast = model.predict(&Rows::new(&[1_735_689_600_000]))?;
 //! assert_eq!(forecast.yhat.len(), 1);
 //! # Ok(())

@@ -6,7 +6,7 @@ use crate::reference_fixtures::{epoch, epochs};
 #[test]
 fn matches_all_python_future_timestamp_fixtures() {
   let fixture: Value = serde_json::from_str(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/future-timestamps.json"
+    "../../tests/fixtures/prophet-1.4.0/future-timestamps.json"
   ))
   .unwrap();
 

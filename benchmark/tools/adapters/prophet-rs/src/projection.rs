@@ -74,10 +74,11 @@ pub struct Posterior {
   pub count: usize,
 }
 
-fn mode_name(mode: ComponentMode) -> &'static str {
+fn mode_name(mode: ComponentMode) -> Result<&'static str> {
   match mode {
-    ComponentMode::Additive => "additive",
-    ComponentMode::Multiplicative => "multiplicative",
+    ComponentMode::Additive => Ok("additive"),
+    ComponentMode::Multiplicative => Ok("multiplicative"),
+    _ => Err("unsupported component mode".into()),
   }
 }
 
@@ -96,8 +97,8 @@ enum Component {
 }
 
 impl Component {
-  fn new(name: &str, value: f64, mode: ComponentMode, trend: f64) -> Self {
-    match mode {
+  fn new(name: &str, value: f64, mode: ComponentMode, trend: f64) -> Result<Self> {
+    Ok(match mode {
       ComponentMode::Additive => Self::Additive {
         name: name.into(),
         value,
@@ -107,7 +108,8 @@ impl Component {
         factor: value,
         contribution: value * trend,
       },
-    }
+      _ => return Err("unsupported component mode".into()),
+    })
   }
 
   fn value(&self) -> f64 {
@@ -188,7 +190,7 @@ impl SavedModel {
           let values = by_name
             .get(name)
             .ok_or_else(|| format!("missing forecast component {name}"))?;
-          Ok(Component::new(name, values[row], mode, trend))
+          Component::new(name, values[row], mode, trend)
         };
 
         Ok(Point {
@@ -311,13 +313,13 @@ impl SavedModel {
       .seasonalities
       .iter()
       .map(|entry| {
-        let mut result = json!({ "name": entry.name, "mode": mode_name(entry.mode) });
+        let mut result = json!({ "name": entry.name, "mode": mode_name(entry.mode)? });
         if let Some(condition) = &entry.condition {
           result["conditionName"] = json!(condition);
         }
-        result
+        Ok(result)
       })
-      .collect();
+      .collect::<Result<_>>()?;
 
     let years = years(&input.history.timestamps)?;
     let events = self
@@ -347,7 +349,7 @@ impl SavedModel {
         let (_, first) = first;
 
         Ok(
-          json!({ "name": name, "mode": mode_name(mode), "dates": dates,
+          json!({ "name": name, "mode": mode_name(mode)?, "dates": dates,
         "lowerWindowDays": first.lower_window, "upperWindowDays": first.upper_window,
         "priorScale": first.prior_scale.unwrap_or(options.holidays_prior_scale) }),
         )
@@ -365,6 +367,7 @@ impl SavedModel {
         Standardize::Auto => ("auto", None),
         Standardize::Always if used.len() == 1 => ("always", Some("constant")),
         Standardize::Always => ("always", None),
+        _ => return Err("unsupported regressor standardization".into()),
       };
       let transform = if let Some(reason) = identity {
         ensure(entry.mean == 0.0 && entry.deviation == 1.0, "identity regressor was standardized")?;
@@ -376,7 +379,7 @@ impl SavedModel {
       // The saved additive coefficient is already in original target units.
       let coefficient = beta / entry.deviation;
       Ok(json!({ "name": entry.name, "priorScale": setting.prior_scale.unwrap_or(options.holidays_prior_scale),
-        "standardization": standardization, "mode": mode_name(entry.mode), "transform": transform,
+        "standardization": standardization, "mode": mode_name(entry.mode)?, "transform": transform,
         "coefficient": coefficient, "center": entry.mean }))
     }).collect::<Result<Vec<_>>>()?;
 

@@ -71,7 +71,7 @@ describe("logistic Python reconciliation catalog", () => {
     )(
       await readFile(
         new URL(
-          "../../../integration/fixtures/prophet-1.4.0/stan-logistic-lbfgs.json",
+          "../../../crates/prophet-core/tests/fixtures/prophet-1.4.0/stan-logistic-lbfgs.json",
           import.meta.url,
         ),
         "utf8",

@@ -205,7 +205,13 @@ fn ess(chains: &[Vec<f64>]) -> f64 {
   let chain_count = chains.len();
   let draws = chains[0].len();
 
+  // Stan divides by the lag-zero covariance. A zero covariance leaves the
+  // initial odd correlation undefined, so its truncation rule gives tau = 2.
   let acov: Vec<Vec<f64>> = chains.iter().map(|chain| autocovariance(chain)).collect();
+  if acov.iter().any(|lags| lags[0] == 0.0) {
+    return (chain_count * draws) as f64 / 2.0;
+  }
+
   let chain_means: Vec<f64> = chains.iter().map(|chain| mean(chain)).collect();
   let chain_variances: Vec<f64> = acov
     .iter()
@@ -485,4 +491,13 @@ mod tests {
 
     assert_eq!(diagnose(&odd), diagnose(&even));
   }
+}
+
+#[cfg(test)]
+#[test]
+fn regression_ess_with_a_constant_indicator_chain() {
+  let mut variable = vec![0.0; 25];
+  variable[10..14].fill(1.0);
+
+  assert_eq!(ess(&[vec![0.0; 25], variable]), 25.0);
 }

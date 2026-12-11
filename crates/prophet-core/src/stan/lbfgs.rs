@@ -552,7 +552,7 @@ mod tests {
   #[cfg_attr(not(target_arch = "wasm32"), test)]
   fn accepted_steps_match_the_frozen_early_trajectory() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-      "../../../../integration/fixtures/prophet-1.4.0/stan-linear-optimizer.json"
+      "../../tests/fixtures/prophet-1.4.0/stan-linear-optimizer.json"
     ))
     .unwrap();
     for case in fixture["cases"].as_array().unwrap() {
@@ -615,7 +615,7 @@ mod tests {
   #[cfg_attr(not(target_arch = "wasm32"), test)]
   fn logistic_defaults_256_matches_frozen_initialization_and_early_steps() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-      "../../../../integration/fixtures/prophet-1.4.0/stan-logistic-lbfgs.json"
+      "../../tests/fixtures/prophet-1.4.0/stan-logistic-lbfgs.json"
     ))
     .unwrap();
     let case = &fixture["cases"][0];

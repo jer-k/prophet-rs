@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
-use crate::compensated_sum::CompensatedSum;
 use crate::fourier::checked_element_count;
 use crate::mixed_map::ComponentMode;
+use crate::pairwise_sum::pairwise_sum;
 use crate::stan::linear_optimizer::StanMapObjective;
 use crate::stan::optimizer::{LogDensityEvaluation, NewtonError, NewtonResult};
 
@@ -776,13 +776,7 @@ impl<'a> StanFlatObjective<'a> {
     )?;
     linear.flat_trend = true;
 
-    let mut sum = CompensatedSum::default();
-
-    for value in target {
-      sum.add(*value);
-    }
-
-    let initial_level = sum.total() / target.len() as f64;
+    let initial_level = pairwise_sum(target) / target.len() as f64;
 
     if !initial_level.is_finite() {
       return Err(MapObjectiveError::NonFiniteResult);
@@ -1112,7 +1106,7 @@ mod tests {
 
   fn reference() -> serde_json::Value {
     serde_json::from_str(include_str!(
-      "../../../integration/fixtures/prophet-1.4.0/stan-linear-optimizer.json"
+      "../tests/fixtures/prophet-1.4.0/stan-linear-optimizer.json"
     ))
     .unwrap()
   }
@@ -1474,7 +1468,7 @@ mod tests {
   impl SameStateCase {
     fn load() -> Vec<Self> {
       let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../integration/fixtures/prophet-1.4.0/stan-differential-same-state.json"
+        "../tests/fixtures/prophet-1.4.0/stan-differential-same-state.json"
       ))
       .unwrap();
 
@@ -1549,7 +1543,7 @@ mod tests {
   #[test]
   fn differential_inputs_match_pinned_stan_density_and_every_gradient_component() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-      "../../../integration/fixtures/prophet-1.4.0/stan-differential-same-state.json"
+      "../tests/fixtures/prophet-1.4.0/stan-differential-same-state.json"
     ))
     .unwrap();
     let tolerance = fixture["tolerances"]["relative"].as_f64().unwrap();

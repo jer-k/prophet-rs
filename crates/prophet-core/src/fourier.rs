@@ -8,8 +8,6 @@ use crate::compensated_sum::CompensatedSum;
 ))]
 mod trig;
 
-const MILLISECONDS_PER_DAY: f64 = 86_400_000.0;
-
 /// Maximum number of `f64` entries owned by one dense numerical buffer.
 ///
 /// The limit keeps a single WASM-side buffer at or below 128 MiB. Checked
@@ -161,7 +159,7 @@ pub fn make_fourier_features(
       return Err(FourierError::InvalidTimestamp { row });
     }
 
-    let epoch_days = timestamp / MILLISECONDS_PER_DAY;
+    let epoch_days = (timestamp / 1_000.0) / 86_400.0;
     let angular_days = TAU * epoch_days;
 
     if !angular_days.is_finite() {
@@ -211,7 +209,10 @@ pub fn apply_seasonality_masks(
     .checked_mul(seasonalities.len())
     .ok_or(FourierError::SizeOverflow)?;
 
-  if masks.len() != expected_masks || masks.iter().any(|value| *value != 0 && *value != 1) {
+  if features.column_count != coefficient_count(seasonalities)?
+    || masks.len() != expected_masks
+    || masks.iter().any(|value| *value != 0 && *value != 1)
+  {
     return Err(FourierError::InvalidCoefficients);
   }
 
@@ -219,10 +220,7 @@ pub fn apply_seasonality_masks(
     let mut coefficient_offset = 0_usize;
 
     for (component, seasonality) in seasonalities.iter().enumerate() {
-      let component_columns = seasonality
-        .fourier_order
-        .checked_mul(2)
-        .ok_or(FourierError::SizeOverflow)?;
+      let component_columns = seasonality.fourier_order * 2;
       let mask = f64::from(masks[row * seasonalities.len() + component]);
       let row_offset = row * features.column_count;
 
@@ -461,4 +459,23 @@ mod tests {
       Err(FourierError::InvalidCoefficients)
     );
   }
+}
+
+#[cfg(test)]
+#[test]
+fn regression_rejects_masks_with_a_different_fourier_order() {
+  let seasonality = FourierSeasonality {
+    period_days: 7.0,
+    fourier_order: 1,
+  };
+  let mut features = make_fourier_features(&[0.0], &[seasonality]).unwrap();
+  let wrong_layout = [FourierSeasonality {
+    fourier_order: 2,
+    ..seasonality
+  }];
+
+  assert_eq!(
+    apply_seasonality_masks(&mut features, &wrong_layout, &[1]),
+    Err(FourierError::InvalidCoefficients)
+  );
 }

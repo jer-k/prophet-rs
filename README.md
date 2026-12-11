@@ -13,7 +13,17 @@ cargo test --workspace --all-features
 ```
 
 Tests check results against Python Prophet 1.4.0 using the reference data in
-`integration/fixtures/prophet-1.4.0`.
+`crates/prophet-core/tests/fixtures/prophet-1.4.0`.
+
+Compare forecast intervals with Python Prophet's `predict(vectorized=False)`,
+which also simulates future changepoints in continuous time. The default Python
+simulation uses the forecast grid and can give narrower intervals on sparse dates.
+
+Cross-validation standardizes regressors within each fold. Python Prophet can
+reuse full-model statistics for regressors that are constant within a fold.
+Rust keeps input order for tied horizons, which can affect rolling MDAPE when a
+window splits a tied group. A seed reproduces draws on the same target, with
+possible last-bit differences between native and wasm32.
 
 ## Benchmarks
 

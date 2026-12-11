@@ -215,7 +215,7 @@ fn fit_from_fixture_point(objective: &dyn StanMapObjective, case: &Value) -> (f6
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn large_fourier_same_point_matches_stan() {
   let fixture = fixture(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/large-fourier-stan.json"
+    "../../tests/fixtures/prophet-1.4.0/large-fourier-stan.json"
   ));
 
   for case in fixture["cases"].as_array().unwrap() {
@@ -234,7 +234,7 @@ fn large_fourier_same_point_matches_stan() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn large_flat_fourier_newton_converges_without_a_density_floor() {
   let fixture = fixture(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/large-fourier-stan.json"
+    "../../tests/fixtures/prophet-1.4.0/large-fourier-stan.json"
   ));
   let case = fixture["cases"]
     .as_array()
@@ -264,7 +264,7 @@ fn large_flat_fourier_newton_converges_without_a_density_floor() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn flat_low_order_newton_matches_stan_endpoints() {
   let fixture = fixture(include_str!(
-    "../../../../integration/fixtures/prophet-1.4.0/flat-low-order-stan.json"
+    "../../tests/fixtures/prophet-1.4.0/flat-low-order-stan.json"
   ));
   let tolerance = &fixture["tolerances"];
   let absolute = |name: &str| tolerance[name].as_f64().unwrap();
