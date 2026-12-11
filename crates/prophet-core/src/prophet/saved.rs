@@ -31,9 +31,7 @@ struct Snapshot<'a> {
   seasonalities: Vec<SavedSeasonality<'a>>,
   holidays: Vec<SavedHoliday<'a>>,
   regressors: Vec<SavedRegressor<'a>>,
-  #[serde(deserialize_with = "Deserialize::deserialize")]
   damping: Option<SavedDamping>,
-  #[serde(deserialize_with = "Deserialize::deserialize")]
   posterior: Option<SavedPosterior<'a>>,
 }
 
@@ -56,7 +54,6 @@ enum SavedTrend<'a> {
     rate: f64,
     offset: f64,
     target_scale: f64,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
     implicit_floor: Option<f64>,
     segments: Segments<'a>,
   },
@@ -78,7 +75,6 @@ struct SavedSeasonality<'a> {
   period_days: f64,
   fourier_order: usize,
   mode: ComponentMode,
-  #[serde(deserialize_with = "Deserialize::deserialize")]
   condition: Option<Cow<'a, str>>,
 }
 
@@ -112,7 +108,6 @@ struct SavedDamping {
 struct SavedPosterior<'a> {
   count: usize,
   draws: Cow<'a, [f64]>,
-  #[serde(deserialize_with = "Deserialize::deserialize")]
   diagnostics: Option<Cow<'a, McmcDiagnostics>>,
 }
 

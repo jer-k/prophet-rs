@@ -234,8 +234,18 @@ fn invalid_format_and_corrupt_state_return_errors() {
   assert!(serde_json::from_str::<FittedProphet>(&VERSION_ONE[..VERSION_ONE.len() - 2]).is_err());
   assert!(serde_json::from_str::<FittedProphet>(&VERSION_ONE.replace("0.25", "1e999")).is_err());
 
+  let mut without_nulls = v1.clone();
+  without_nulls
+    .as_object_mut()
+    .unwrap()
+    .retain(|_, value| !value.is_null());
+  assert_eq!(
+    serde_json::from_value::<FittedProphet>(without_nulls).unwrap(),
+    serde_json::from_value::<FittedProphet>(v1.clone()).unwrap()
+  );
+
   let mut missing = v1.clone();
-  missing.as_object_mut().unwrap().remove("posterior");
+  missing.as_object_mut().unwrap().remove("noise_scale");
   assert!(serde_json::from_value::<FittedProphet>(missing).is_err());
 
   for (label, pointer, replacement) in [

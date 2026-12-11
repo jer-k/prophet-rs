@@ -1119,7 +1119,9 @@ fn as_numbers(timestamps: &[i64]) -> Vec<f64> {
 /// training rows are omitted. [`Self::diagnostics`] returns the original sampler
 /// diagnostics, or `None` if no sampler ran.
 ///
-/// When using JSON, enable serde_json's `float_roundtrip` feature for exact predictions.
+/// Save as JSON, with serde_json's `float_roundtrip` feature for exact predictions.
+/// Formats that store fields by position, such as bincode, may misread a model saved
+/// by another version of this crate.
 #[cfg_attr(
   feature = "serde",
   doc = r#"
