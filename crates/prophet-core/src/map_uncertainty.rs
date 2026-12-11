@@ -68,12 +68,24 @@ impl TrendDamping<'_> {
       return trend;
     }
 
-    let level = bounds.map_or(self.level, |(floor, capacity)| {
-      self.level.clamp(floor, capacity)
-    });
+    let level = bounds.map_or(self.level, |bounds| within(self.level, bounds));
     let trend = (trend - level) * factor + level;
 
-    bounds.map_or(trend, |(floor, capacity)| trend.clamp(floor, capacity))
+    bounds.map_or(trend, |bounds| within(trend, bounds))
+  }
+}
+
+/// Clamps `value` to `[floor, capacity]` like `f64::clamp`, keeping NaN, without its panic.
+///
+/// Callers validate the bounds already. Avoiding `f64::clamp`'s assertion keeps float
+/// formatting out of WebAssembly builds, about 11 kB gzipped.
+fn within(value: f64, (floor, capacity): (f64, f64)) -> f64 {
+  if value < floor {
+    floor
+  } else if value > capacity {
+    capacity
+  } else {
+    value
   }
 }
 
